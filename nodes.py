@@ -24,6 +24,7 @@ from . import holds
 from . import style_timeline
 from . import vosr2
 from . import motion_replace
+from . import face_detail
 
 # Why a HyperFlow .gguf cannot load here (the gguf package, which this pack's requirements install),
 # or None. The INT8 safetensors files load either way.
@@ -257,6 +258,7 @@ class H3Take(io.ComfyNode):
             timeline = {"markers": markers, "length": length, "conditioning": variants}
             positive = [[text, dict(meta, h3_style_timeline=timeline)] for text, meta in positive]
 
+        hold_notes = []
         if span is not None or window is not None:
             # A carried take brings its own sound for the held span. A track given with it replaces that.
             track = source_audio if carry is None or audio_hold == "full" else None
@@ -265,9 +267,9 @@ class H3Take(io.ComfyNode):
                 pieces.append(second)
             latent = cls.hold(latent, vae, audio_vae, pieces, length, width, height,
                               video_feather, audio_feather, region, carry, context_noise or 0.0,
-                              region_frame=region_frame, pooled_region=pooled_region)
+                              region_frame=region_frame, pooled_region=pooled_region, notes=hold_notes)
 
-        card = "; ".join(decided["labels"])
+        card = "; ".join(decided["labels"] + hold_notes)
         if styles:
             card += "; experimental style blend, %s encodings: use H3 Style Guider" % len(styles)
         if decided["length_note"] == "short":
@@ -276,7 +278,7 @@ class H3Take(io.ComfyNode):
 
     @staticmethod
     def hold(latent, vae, audio_vae, pieces, length, width, height, video_feather, audio_feather, region, carry=None,
-             context_noise=0.0, region_frame=-1, pooled_region=False):
+             context_noise=0.0, region_frame=-1, pooled_region=False, notes=None):
         total_steps = video_steps(length)
         video_curve = None
         audio_curve = None
@@ -294,12 +296,24 @@ class H3Take(io.ComfyNode):
                     video_latent, audio_tail = carry_tail(carry, steps, audio_ticks(span["hold"]))
                     if tuple(video_latent.shape[3:]) != (height // 16, width // 16):
                         raise ValueError("carry is a different size from this take")
+                    if notes is not None:
+                        notes.append("carry hold")
                 else:
                     video_latent = holds.held_picture(held, steps, height, width)
                     if video_latent is None:
+                        reason = "size mismatch" if isinstance(held, dict) else "no saved hold"
+                        logging.getLogger("h3_take").warning(
+                            "H3Take falling back to VAE re-encode for %s held frames at %sx%s (%s); "
+                            "chaining VAE re-encodes can darken and soften video.",
+                            span["hold"], width, height, reason,
+                        )
+                        if notes is not None:
+                            notes.append("VAE re-encode (%s)" % reason)
                         held = None       # the sound follows the picture: both from the latents, or both from the file
                         start = span["source_start"]
                         video_latent = encode_video(vae, frames[start:start + span["hold"]], width, height, steps)
+                    elif notes is not None:
+                        notes.append("latent hold")
                 video_curve = merge_curves(
                     video_curve, hold_curve(total_steps, video_first, steps, base=span["keep"], feather=video_feather,
                                context_noise=context_noise)
@@ -982,6 +996,100 @@ class H3RefineLatent(io.ComfyNode):
         return io.NodeOutput(out)
 
 
+class H3AnchorLatent(io.ComfyNode):
+    """AV-safe video-only latent AdaIN anchor to counteract exposure darkening and contrast burn across extensions."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3AnchorLatent",
+            display_name="H3 Anchor Latent (experimental)",
+            category="minimax/h3",
+            description=(
+                "Gently pull generated video latent channel statistics toward a reference latent (or the take's own "
+                "held opening frames) using AV-safe AdaIN, leaving nested audio and held frames untouched. "
+                "Place after SamplerCustomAdvanced (before VAEDecode / H3SaveHold) on extension chains to reduce darkening and burn."
+            ),
+            inputs=[
+                io.Latent.Input("latent", tooltip="Sampled H3 latent (nested video+audio or plain video latent)."),
+                io.Latent.Input("reference", optional=True, tooltip="Optional pristine shot-root or source_hold latent. When omitted, anchors generated frames to the held opening frames."),
+                io.Float.Input("strength", default=0.25, min=0.0, max=1.0, step=0.05, tooltip="Blend weight toward reference stats (0.15-0.35 recommended; 0 disables)."),
+                io.Combo.Input("mode", options=["mean_and_std", "mean_only"], default="mean_and_std", tooltip="mean_and_std counters both darkening and contrast burn; mean_only shifts exposure/tint without scaling contrast."),
+                io.Int.Input("hold_frames", default=39, min=0, max=3600, step=1, optional=True, tooltip="Leading held frames to leave untouched (39 for extend_after; 0 anchors the whole clip to reference)."),
+                io.Int.Input("ramp_steps", default=2, min=0, max=16, step=1, optional=True, tooltip="Latent steps after the hold over which anchoring ramps in to avoid a seam step."),
+                io.Boolean.Input("per_frame", default=False, optional=True, tooltip="Match each latent step independently (reduces intra-clip flicker in static lighting; off preserves lighting ramps)."),
+            ],
+            outputs=[io.Latent.Output(display_name="latent")],
+        )
+
+    @classmethod
+    def execute(cls, latent, reference=None, strength=0.25, mode="mean_and_std",
+                hold_frames=39, ramp_steps=2, per_frame=False) -> io.NodeOutput:
+        import comfy.nested_tensor
+
+        samples = latent["samples"]
+        video, audio = holds.streams(samples)
+        ref_video = None
+        if isinstance(reference, dict):
+            ref_src = reference.get("final") if reference.get("final") is not None else reference.get("samples")
+            if ref_src is not None:
+                ref_video, _ = holds.streams(ref_src)
+        hold_steps = video_steps(int(hold_frames)) if int(hold_frames or 0) > 0 else 0
+        anchored = holds.anchor_video_latent(
+            video, reference=ref_video, strength=float(strength), mode=mode,
+            hold_steps=hold_steps, ramp_steps=int(ramp_steps or 0), per_frame=bool(per_frame),
+        )
+        out = dict(latent)
+        out["samples"] = comfy.nested_tensor.NestedTensor((anchored, audio)) if audio is not None else anchored
+        return io.NodeOutput(out)
+
+
+class H3TailGuide(io.ComfyNode):
+    """Attach saved H3 AV hold latents directly as a native minimax_keyframes guide (zero VAE round-trip, unmasked target)."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3TailGuide",
+            display_name="H3 Tail Guide (experimental)",
+            category="minimax/h3",
+            description=(
+                "Attach a saved H3 hold latent (from H3 Load Clip's hold output) directly to conditioning as a native "
+                "MiniMax H3 minimax_keyframes guide, allowing an unmasked target window to continue without noise_mask or VAE re-encode."
+            ),
+            inputs=[
+                io.Conditioning.Input("positive"),
+                io.Latent.Input("source_hold", tooltip="Hold latent from H3 Load Clip (picture + optional audio)."),
+                io.Int.Input("frame_idx", default=0, min=0, max=3600, optional=True),
+                io.Float.Input("visual_cond_noise_aug", default=0.999, min=0.5, max=1.0, step=0.005, optional=True),
+                io.Float.Input("audio_cond_noise_aug", default=1.0, min=0.5, max=1.0, step=0.005, optional=True),
+            ],
+            outputs=[io.Conditioning.Output(display_name="positive")],
+        )
+
+    @classmethod
+    def execute(cls, positive, source_hold, frame_idx=0, visual_cond_noise_aug=0.999, audio_cond_noise_aug=1.0) -> io.NodeOutput:
+        import node_helpers
+
+        if not isinstance(source_hold, dict) or source_hold.get("samples") is None:
+            raise ValueError("H3TailGuide needs a saved hold latent from H3 Load Clip (start on multiple of 17, length 17k+5)")
+        video, audio = holds.streams(source_hold["samples"])
+        if audio is None and source_hold.get("audio") is not None:
+            audio = source_hold["audio"]
+        kf = {"resolved_frame_index": int(frame_idx), "latent": video.float().clone()}
+        if audio is not None:
+            kf["audio_latent"] = audio.float().clone()
+        keyframes = list(positive[0][1].get("minimax_keyframes", []))
+        keyframes.append(kf)
+        keyframes.sort(key=lambda item: float(item.get("resolved_frame_index", 0)))
+        values = {
+            "minimax_keyframes": keyframes,
+            "minimax_visual_cond_noise_aug": float(visual_cond_noise_aug),
+            "minimax_audio_cond_noise_aug": float(audio_cond_noise_aug),
+        }
+        return io.NodeOutput(node_helpers.conditioning_set_values(positive, values))
+
+
 def _sam3_track_person(sam_model, sam_clip, images, subject="person", detect_threshold=0.35, track_threshold=0.5):
     """Detect and track the primary subject across an IMAGE batch [N, H, W, C] via native SAM3 nodes."""
     from comfy_extras.nodes_sam3 import SAM3_Detect, SAM3_TrackToMask, SAM3_VideoTrack
@@ -1569,27 +1677,107 @@ class H3SwapGuard(io.ComfyNode):
         return io.NodeOutput(sampled)
 
 
+class H3ExtractFaceCrop(io.ComfyNode):
+    """Track the primary face in a video batch and extract a smooth sub-pixel crop for H3 refinement."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3ExtractFaceCrop",
+            display_name="H3 Extract Face Crop",
+            category="minimax/h3",
+            description=(
+                "Track the primary face at full resolution with YuNet and extract a sub-pixel smooth "
+                "head-and-shoulders crop (padded to H3's 5 + 17k frame grid) for H3 ref2va refinement."
+            ),
+            inputs=[
+                io.Image.Input("images"),
+                io.Int.Input("crop_size", default=face_detail.CROP_SIZE, min=256, max=1024, step=32),
+                io.Float.Input("pad_factor", default=face_detail.PAD_FACTOR, min=2.0, max=8.0, step=0.1, optional=True),
+                io.Int.Input("min_side", default=face_detail.MIN_SIDE, min=64, max=512, step=8, optional=True),
+                io.Float.Input("score_thresh", default=face_detail.SCORE_THRESH, min=0.1, max=0.95, step=0.05, optional=True),
+            ],
+            outputs=[
+                io.Image.Output(display_name="crop_images"),
+                io.String.Output(display_name="track_json"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, images, crop_size=face_detail.CROP_SIZE, pad_factor=face_detail.PAD_FACTOR,
+                min_side=face_detail.MIN_SIDE, score_thresh=face_detail.SCORE_THRESH) -> io.NodeOutput:
+        model_path = face_detail.ensure_yunet(auto_download=True)
+        rgb = (images[..., :3].detach().cpu().float().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+        frames_bgr = [np.ascontiguousarray(frame[..., ::-1]) for frame in rgb]
+        h, w = frames_bgr[0].shape[:2]
+        track = face_detail.track_primary_face(frames_bgr, model_path, score_thresh=float(score_thresh))
+        boxes, _ = face_detail.build_crop_boxes(track, w, h, pad_factor=float(pad_factor), min_side=int(min_side))
+        crops_bgr = face_detail.extract_crop_frames(frames_bgr, boxes, out_size=int(crop_size))
+        crops_rgb = np.stack([c[..., ::-1] for c in crops_bgr], axis=0).astype(np.float32) / 255.0
+        track_json = face_detail.serialize_track(track, boxes, orig_frames=len(frames_bgr), crop_size=int(crop_size))
+        return io.NodeOutput(torch.from_numpy(crops_rgb), track_json)
+
+
+class H3CompositeFaceCrop(io.ComfyNode):
+    """Blend a refined face crop back into the full-resolution video with sub-pixel registration and Lab color match."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3CompositeFaceCrop",
+            display_name="H3 Composite Face Crop",
+            category="minimax/h3",
+            description=(
+                "Register the refined face crop back onto the tracked head position, match border exposure/color "
+                "in Lab space, and feather-composite it back onto the full-resolution frames."
+            ),
+            inputs=[
+                io.Image.Input("images"),
+                io.Image.Input("refined_crop"),
+                io.String.Input("track_json"),
+                io.Boolean.Input("register_face", default=True, optional=True),
+            ],
+            outputs=[io.Image.Output(display_name="images")],
+        )
+
+    @classmethod
+    def execute(cls, images, refined_crop, track_json, register_face=True) -> io.NodeOutput:
+        track, boxes, orig_frames, _ = face_detail.deserialize_track(track_json)
+        model_path = face_detail.ensure_yunet(auto_download=False) if register_face else None
+        rgb_orig = (images[..., :3].detach().cpu().float().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+        rgb_ref = (refined_crop[..., :3].detach().cpu().float().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+        orig_bgr = [np.ascontiguousarray(frame[..., ::-1]) for frame in rgb_orig[:orig_frames]]
+        ref_bgr = [np.ascontiguousarray(frame[..., ::-1]) for frame in rgb_ref[:orig_frames]]
+        out_bgr = face_detail.composite_refined_face(
+            orig_bgr, ref_bgr, boxes, track, model_path=model_path, register_face=bool(register_face)
+        )
+        out_rgb = np.stack([c[..., ::-1] for c in out_bgr], axis=0).astype(np.float32) / 255.0
+        return io.NodeOutput(torch.from_numpy(out_rgb))
+
+
 NODE_CLASS_MAPPINGS = {"H3SpriteGuide": H3SpriteGuide, "H3DefringeMatte": H3DefringeMatte, "H3SpriteSheet": H3SpriteSheet, "H3Take": H3Take, "H3LoadClip": H3LoadClip, "H3SaveHold": H3SaveHold, "H3LoadStill": H3LoadStill, "H3LoadSound": H3LoadSound,
                        "H3VOSR2Video": H3VOSR2Video,
                        "H3StyleGuider": H3StyleGuider,
-                       "H3Lora": H3Lora, "H3LoadTake": H3LoadTake, "H3RefineLatent": H3RefineLatent, "H3HyperFlowLoader": H3HyperFlowLoader,
+                       "H3Lora": H3Lora, "H3LoadTake": H3LoadTake, "H3RefineLatent": H3RefineLatent, "H3AnchorLatent": H3AnchorLatent, "H3TailGuide": H3TailGuide, "H3HyperFlowLoader": H3HyperFlowLoader,
                        "H3HybridLoader": H3HybridLoader,
                        "H3HyperFlowSigmas": H3HyperFlowSigmas, "H3SmallTextEncoder": H3SmallTextEncoder,
                        "H3GatedSDPose": H3GatedSDPose, "H3IsolateCharacter": H3IsolateCharacter,
                        "H3TrackSubjectMask": H3TrackSubjectMask, "H3SliceBatch": H3SliceBatch,
                        "H3ApplyEditMask": H3ApplyEditMask, "H3JoinWindow": H3JoinWindow,
                        "H3SwapGuard": H3SwapGuard,
+                       "H3ExtractFaceCrop": H3ExtractFaceCrop, "H3CompositeFaceCrop": H3CompositeFaceCrop,
                        "H3CompositeSourcePlate": H3CompositeSourcePlate, "H3FlashControlNetApply": H3FlashControlNetApply}
 NODE_DISPLAY_NAME_MAPPINGS = {"H3SpriteGuide": "H3 Sprite Motion Guide", "H3DefringeMatte": "H3 Defringe Matte", "H3SpriteSheet": "H3 Sprite Sheet", "H3Take": "H3 Take", "H3LoadClip": "H3 Load Clip", "H3SaveHold": "H3 Save Hold", "H3LoadStill": "H3 Load Still",
                               "H3VOSR2Video": "H3 VOSR2 Video (experimental)",
                               "H3StyleGuider": "H3 Style Guider (experimental)",
-                              "H3LoadSound": "H3 Load Sound", "H3Lora": "H3 LoRA", "H3LoadTake": "H3 Load Take", "H3RefineLatent": "H3 Refine Latent",
+                              "H3LoadSound": "H3 Load Sound", "H3Lora": "H3 LoRA", "H3LoadTake": "H3 Load Take", "H3RefineLatent": "H3 Refine Latent", "H3AnchorLatent": "H3 Anchor Latent (experimental)", "H3TailGuide": "H3 Tail Guide (experimental)",
                               "H3HyperFlowLoader": "H3 HyperFlow Loader", "H3HybridLoader": "H3 Hybrid Block Loader", "H3HyperFlowSigmas": "H3 HyperFlow Sigmas",
                               "H3SmallTextEncoder": "H3 Small Text Encoder",
                               "H3GatedSDPose": "H3 Gated SDPose Extractor", "H3IsolateCharacter": "H3 Isolate Character",
                               "H3TrackSubjectMask": "H3 Track Subject Mask", "H3SliceBatch": "H3 Slice Batch",
                               "H3ApplyEditMask": "H3 Apply Edit Mask", "H3JoinWindow": "H3 Join Window",
                               "H3SwapGuard": "H3 Swap Guard",
+                              "H3ExtractFaceCrop": "H3 Extract Face Crop", "H3CompositeFaceCrop": "H3 Composite Face Crop",
                               "H3CompositeSourcePlate": "H3 Composite Source Plate", "H3FlashControlNetApply": "H3 Flash ControlNet Apply"}
 # The editor's graphs name each node's twin, an id no other pack registers (see twins.py).
 NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS = with_twins(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)

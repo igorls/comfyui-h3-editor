@@ -315,6 +315,10 @@ corner or **Zoom** to resize it. **Apply crop** affects this placement in the
 viewer and export. **Reset framing** restores the full source at the cut's aspect ratio.
 
 **Export a range.** Mark **In** and **Out** on the timeline and click **Export**.
+
+**Export with transparency.** Choose **Transparent WebM** in the Export dialog. **Flat backdrop** keys a solid background
+that reaches the frame edges. **Black light plate** gives glow and sparks partial coverage, and also makes dark objects more
+transparent. The key runs on the composed cut after rendering. Standard MP4 exports remain opaque.
 The dialog selects **Marked range** and shows its duration. You can also choose
 **Whole timeline**. The exported range includes the displayed Out frame, picture
 transitions, rendered VFX and the mixed soundtrack.

@@ -253,6 +253,8 @@ def main():
     p.add_argument("project")
     p.add_argument("--from", dest="first", type=int, help="First timeline frame to export, inclusive.")
     p.add_argument("--to", dest="last", type=int, help="Stop before this timeline frame. Give both ends for a range.")
+    p.add_argument("--format", choices=["mp4", "webm-alpha"], default="mp4", help="Media format. Defaults to MP4.")
+    p.add_argument("--matte", choices=["flat", "light"], help="WebM alpha key. Defaults to flat; light keys glow on black.")
     p.add_argument("--out", help="Also download it here.")
     p = sub.add_parser("pack", help="Download a project as one zip, to open on another machine with unpack or in the editor.")
     p.add_argument("project")
@@ -475,7 +477,13 @@ def main():
     elif c == "export":
         if (args.first is None) != (args.last is None):
             raise SystemExit("A range needs both --from and --to (exclusive).")
+        if args.matte and args.format != "webm-alpha":
+            raise SystemExit("An alpha matte needs --format webm-alpha.")
         body = {} if args.first is None else {"range": {"from": args.first, "to": args.last}}
+        if args.format != "mp4":
+            body["format"] = args.format
+            if args.matte:
+                body["matte"] = args.matte
         made = api("POST", project_path(args.project) + "/export", body, timeout=1800)
         print("Exported to ComfyUI's output folder: %s/%s" % (made["subfolder"], made["filename"]))
         if args.out:

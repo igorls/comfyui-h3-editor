@@ -235,5 +235,67 @@ class HeldTest(unittest.TestCase):
         self.assertIsNone(holds.held_sound(held, None, self.like))
 
 
+@unittest.skipIf(torch is None, "needs torch")
+class AnchorLatentTest(unittest.TestCase):
+    def test_zero_strength_returns_tensor_unchanged(self):
+        video = torch.randn(1, 4, 16, 8, 8)
+        out = holds.anchor_video_latent(video, strength=0.0, hold_steps=4)
+        self.assertTrue(torch.equal(out, video))
+
+    def test_self_anchor_keeps_held_steps_exact_and_pulls_drifted_tail(self):
+        torch.manual_seed(7)
+        held = torch.randn(1, 4, 6, 8, 8) * 1.0 + 2.0
+        # Simulated darkened + over-contrasted generated tail.
+        drifted = torch.randn(1, 4, 10, 8, 8) * 2.5 - 3.0
+        video = torch.cat([held, drifted], dim=2)
+        out = holds.anchor_video_latent(video, strength=1.0, mode="mean_and_std", hold_steps=6, ramp_steps=0)
+        self.assertTrue(torch.equal(out[:, :, :6], held))
+        ref_mean = held.mean(dim=(2, 3, 4))
+        ref_std = held.std(dim=(2, 3, 4), unbiased=False)
+        out_mean = out[:, :, 6:].mean(dim=(2, 3, 4))
+        out_std = out[:, :, 6:].std(dim=(2, 3, 4), unbiased=False)
+        self.assertTrue(torch.allclose(out_mean, ref_mean, atol=1e-4))
+        self.assertTrue(torch.allclose(out_std, ref_std, atol=1e-3))
+
+    def test_ramp_steps_blend_gradually_after_hold(self):
+        held = torch.ones(1, 2, 4, 4, 4) * 10.0
+        gen = torch.zeros(1, 2, 6, 4, 4)
+        video = torch.cat([held, gen], dim=2)
+        out = holds.anchor_video_latent(video, strength=0.6, mode="mean_only", hold_steps=4, ramp_steps=2)
+        self.assertTrue(torch.equal(out[:, :, :4], held))
+        # Step 4 gets weight 0.6 * 1/3 = 0.2 -> 2.0; step 5 gets 0.6 * 2/3 = 0.4 -> 4.0; step 6+ gets 0.6 -> 6.0.
+        self.assertAlmostEqual(out[0, 0, 4, 0, 0].item(), 2.0, places=4)
+        self.assertAlmostEqual(out[0, 0, 5, 0, 0].item(), 4.0, places=4)
+        self.assertAlmostEqual(out[0, 0, 6, 0, 0].item(), 6.0, places=4)
+
+    def test_explicit_reference_and_mean_only_preserves_std(self):
+        torch.manual_seed(11)
+        ref = torch.randn(1, 3, 4, 6, 6) * 0.5 + 5.0
+        video = torch.randn(1, 3, 8, 6, 6) * 2.0 - 4.0
+        orig_std = video.std(dim=(2, 3, 4), unbiased=False)
+        out = holds.anchor_video_latent(video, reference=ref, strength=1.0, mode="mean_only", hold_steps=0)
+        self.assertTrue(torch.allclose(out.mean(dim=(2, 3, 4)), ref.mean(dim=(2, 3, 4)), atol=1e-4))
+        self.assertTrue(torch.allclose(out.std(dim=(2, 3, 4), unbiased=False), orig_std, atol=1e-4))
+
+    def test_per_frame_matches_each_step_independently(self):
+        torch.manual_seed(13)
+        ref = torch.randn(1, 2, 4, 8, 8) + 1.0
+        # Two steps with very different means.
+        s0 = torch.randn(1, 2, 1, 8, 8) - 5.0
+        s1 = torch.randn(1, 2, 1, 8, 8) + 7.0
+        video = torch.cat([s0, s1], dim=2)
+        out = holds.anchor_video_latent(video, reference=ref, strength=1.0, mode="mean_and_std", hold_steps=0, per_frame=True)
+        ref_mean = ref.mean(dim=(2, 3, 4))
+        self.assertTrue(torch.allclose(out[:, :, 0].mean(dim=(2, 3)), ref_mean, atol=1e-4))
+        self.assertTrue(torch.allclose(out[:, :, 1].mean(dim=(2, 3)), ref_mean, atol=1e-4))
+
+    def test_channel_mismatch_and_invalid_mode_raise(self):
+        video = torch.zeros(1, 4, 6, 4, 4)
+        with self.assertRaisesRegex(ValueError, "channels"):
+            holds.anchor_video_latent(video, reference=torch.zeros(1, 8, 4, 4, 4), strength=0.5)
+        with self.assertRaisesRegex(ValueError, "mode"):
+            holds.anchor_video_latent(video, strength=0.5, mode="invalid")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -270,3 +270,66 @@ def held_sound(held, window, like):
     if audio.dim() != like.dim() or audio.shape[-1] != window["ticks"] or tuple(audio.shape[1:-1]) != tuple(like.shape[1:-1]):
         return None
     return audio.float()
+
+
+def anchor_video_latent(video, reference=None, strength=0.25, mode="mean_and_std",
+                        hold_steps=0, ramp_steps=2, per_frame=False, eps=1e-5):
+    """Pull a generated video latent's per-channel statistics toward a reference latent (AV-safe AdaIN).
+
+    video      [B, C, T, H, W] video latent tensor (caller leaves any nested audio stream untouched).
+    reference  optional [B, C, T_ref, H_ref, W_ref] reference video latent (e.g. shot root or source_hold).
+               When None and hold_steps > 0, anchors generated steps [hold_steps:] to held steps [:hold_steps].
+    strength   blend weight in [0, 1]. 0 returns video unchanged.
+    mode       "mean_and_std" (counters darkening and contrast burn) or "mean_only" (exposure/tint shift only).
+    hold_steps leading latent steps kept untouched (e.g. 12 for a 39-frame extend_after hold).
+    ramp_steps linear ramp from 0 to strength over the first ramp_steps generated steps to avoid a seam step.
+    per_frame  when True, compute source stats per generated temporal step; when False, across the generated span.
+    """
+    import torch
+
+    if video.dim() != 5:
+        raise ValueError("expected a 5D H3 video latent [B, C, T, H, W], got %sD" % video.dim())
+    if mode not in ("mean_and_std", "mean_only"):
+        raise ValueError("mode must be 'mean_and_std' or 'mean_only', got %r" % (mode,))
+    strength = float(strength)
+    if strength <= 0.0:
+        return video
+    strength = min(1.0, strength)
+    total = int(video.shape[2])
+    hold_steps = max(0, min(int(hold_steps or 0), total))
+    if hold_steps >= total:
+        return video
+    if reference is None:
+        if hold_steps <= 0:
+            return video
+        ref = video[:, :, :hold_steps].float()
+    else:
+        if reference.dim() != 5:
+            raise ValueError("expected a 5D reference video latent [B, C, T, H, W], got %sD" % reference.dim())
+        if reference.shape[1] != video.shape[1]:
+            raise ValueError("reference channels %s do not match video channels %s"
+                             % (reference.shape[1], video.shape[1]))
+        ref = reference.to(device=video.device, dtype=torch.float32)
+    ref_mean = ref.mean(dim=(2, 3, 4), keepdim=True)
+    ref_std = ref.std(dim=(2, 3, 4), unbiased=False, keepdim=True) if mode == "mean_and_std" else None
+    gen = video[:, :, hold_steps:].float()
+    gen_steps = int(gen.shape[2])
+    dims = (3, 4) if per_frame else (2, 3, 4)
+    gen_mean = gen.mean(dim=dims, keepdim=True)
+    if mode == "mean_and_std":
+        gen_std = gen.std(dim=dims, unbiased=False, keepdim=True)
+        anchored = (gen - gen_mean) / (gen_std + float(eps)) * ref_std + ref_mean
+    else:
+        anchored = gen - gen_mean + ref_mean
+    ramp = max(0, int(ramp_steps or 0))
+    if ramp > 0 and hold_steps > 0:
+        weights = torch.full((1, 1, gen_steps, 1, 1), strength, device=gen.device, dtype=gen.dtype)
+        span = min(ramp, gen_steps)
+        for k in range(span):
+            weights[:, :, k] = strength * float(k + 1) / float(ramp + 1)
+    else:
+        weights = strength
+    blended = (gen + weights * (anchored - gen)).to(dtype=video.dtype)
+    if hold_steps > 0:
+        return torch.cat([video[:, :, :hold_steps], blended], dim=2)
+    return blended

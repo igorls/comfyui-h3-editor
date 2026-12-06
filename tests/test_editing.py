@@ -183,12 +183,12 @@ class LinkedTest(unittest.TestCase):
         self.assertEqual((clip["link"]["b"]["first"], item["in"], item["out"]), (0, 30, 192 - 22 + 9))
         self.assertEqual((item["start"], second["start"]), (item_end(first), item_end(item)))
 
-    def test_a_bridge_to_a_trimmed_clip_moves_its_start_onto_the_grid(self):
+    def test_a_bridge_to_a_trimmed_clip_keeps_its_exact_start(self):
         project = scene(124, 124)
         first, second = store.ordered(project)
         second["in"] = 3
         clip, _ = add_linked(project, first["id"], "bridge")
-        self.assertEqual((clip["link"]["b"]["first"], second["in"]), (17, 26))
+        self.assertEqual((clip["link"]["b"]["first"], second["in"]), (3, 12))
 
     def test_a_bridge_needs_22_frames_of_the_next_clip(self):
         project = scene(124, 124)
@@ -214,8 +214,8 @@ class LinkedTest(unittest.TestCase):
         first, second = store.ordered(project)
         first["out"], second["in"] = 110, 3
         clip, _ = add_linked(project, first["id"], "bridge", arrive="pin")
-        self.assertEqual((clip["link"]["a"]["last"], clip["link"]["b"]["first"]), (107, 3))
-        self.assertEqual((first["out"], second["in"]), (98, 3))
+        self.assertEqual((clip["link"]["a"]["last"], clip["link"]["b"]["first"]), (110, 3))
+        self.assertEqual((first["out"], second["in"]), (101, 3))
 
     def test_a_bridge_can_arrive_on_a_short_clip(self):
         project = scene(124, 124)
@@ -263,34 +263,82 @@ class LinkedTest(unittest.TestCase):
         accept_take(project, clip["id"], take("tx", 192))
         self.assertEqual((item["in"], item["out"]), (30, 192))
 
-    def test_extending_a_trimmed_clip_moves_its_cut_onto_the_latent_grid(self):
-        # 100 is not a place the picture latent can be cut: the nearest one before it is 90 (39 + 17 * 3).
+    def test_extending_a_trimmed_clip_keeps_its_exact_cut_without_cropping(self):
+        # 100 is off H3's 17-frame grid, but extending must not silently drop 10 frames (90..100) of dialogue.
         project = scene(124, 124)
         first = store.ordered(project)[0]
         update_item(project, first["id"], {"out": 100}, ripple=True)
         clip, item = add_linked(project, first["id"], "extend_after")
-        self.assertEqual((clip["link"]["a"]["first"], clip["link"]["a"]["last"]), (0, 90))
-        self.assertEqual(first["out"], 81)
-        self.assertEqual(item["start"], 81)
+        self.assertEqual((clip["link"]["a"]["first"], clip["link"]["a"]["last"]), (0, 100))
+        self.assertEqual(first["out"], 91)
+        self.assertEqual(item["start"], 91)
         # What followed still touches the new clip.
         self.assertEqual(store.ordered(project)[2]["start"], item_end(item))
 
-    def test_extending_before_a_trimmed_start_moves_it_onto_the_latent_grid(self):
+    def test_join_side_can_still_snap_onto_the_latent_grid_when_asked(self):
+        project = scene(124, 124)
+        first = store.ordered(project)[0]
+        update_item(project, first["id"], {"out": 100}, ripple=True)
+        link = {"mode": "extend_after", "hold": 39, "handover": 9}
+        store.join_side(project, link, "a", first, snap=True)
+        self.assertEqual((link["a"]["first"], link["a"]["last"], first["out"]), (0, 90, 81))
+
+    def test_extending_before_a_trimmed_start_keeps_its_exact_cut(self):
         project = scene(124, 124)
         second = store.ordered(project)[1]
         second["in"] = 20
         clip, item = add_linked(project, second["id"], "extend_before")
-        self.assertEqual(clip["link"]["a"]["first"], 34)
-        self.assertEqual(second["in"], 43)
+        self.assertEqual(clip["link"]["a"]["first"], 20)
+        self.assertEqual(second["in"], 29)
         self.assertEqual(second["start"], item_end(item))
 
-    def test_a_bridge_that_holds_moves_both_cuts_onto_the_latent_grid(self):
+    def test_a_bridge_that_holds_keeps_trimmed_cuts_exact(self):
         project = scene(124, 124)
         first, second = store.ordered(project)
         first["out"], second["in"] = 110, 3
         clip, _ = add_linked(project, first["id"], "bridge", arrive="hold")
-        self.assertEqual((clip["link"]["a"]["last"], clip["link"]["b"]["first"]), (107, 17))
-        self.assertEqual((first["out"], second["in"]), (98, 26))
+        self.assertEqual((clip["link"]["a"]["last"], clip["link"]["b"]["first"]), (110, 3))
+        self.assertEqual((first["out"], second["in"]), (101, 12))
+
+    def test_removing_an_extension_restores_its_sources_handover(self):
+        project = scene(124, 124)
+        first, second = store.ordered(project)
+        clip, item = add_linked(project, first["id"], "extend_after")
+        self.assertEqual((first["out"], item["start"]), (115, 115))
+        # Non-ripple remove restores the 9 handover frames back to first without shifting second.
+        store.remove_item(project, item["id"], ripple=False)
+        self.assertEqual((first["in"], first["out"]), (0, 124))
+        self.assertEqual(second["start"], 226)
+
+    def test_ripple_removing_an_extension_or_bridge_restores_the_original_timeline(self):
+        project = scene(124, 124)
+        first, _ = store.ordered(project)
+        _, item = add_linked(project, first["id"], "extend_after")
+        store.remove_item(project, item["id"], ripple=True)
+        self.assertEqual(starts(project), [(0, 124), (124, 248)])
+        self.assertEqual((first["in"], first["out"]), (0, 124))
+
+        project2 = scene(124, 124)
+        _, second2 = store.ordered(project2)
+        _, before_item = add_linked(project2, second2["id"], "extend_before")
+        store.remove_item(project2, before_item["id"], ripple=True)
+        self.assertEqual(starts(project2), [(0, 124), (124, 248)])
+        self.assertEqual((second2["in"], second2["out"]), (0, 124))
+
+        project3 = scene(124, 124)
+        first3, second3 = store.ordered(project3)
+        _, bridge_item = add_linked(project3, first3["id"], "bridge", arrive="hold")
+        store.remove_item(project3, bridge_item["id"], ripple=True)
+        self.assertEqual(starts(project3), [(0, 124), (124, 248)])
+        self.assertEqual((first3["out"], second3["in"]), (124, 0))
+
+    def test_removing_a_linked_clip_restores_its_sources_handover(self):
+        project = scene(124, 124)
+        first = store.ordered(project)[0]
+        clip, _ = add_linked(project, first["id"], "extend_after")
+        self.assertEqual(first["out"], 115)
+        store.remove_clip(project, clip["id"])
+        self.assertEqual(first["out"], 124)
 
     def test_footage_keeps_its_cut(self):
         project = scene(124, 124)
@@ -351,9 +399,9 @@ class JoinTest(unittest.TestCase):
     def test_rendering_again_after_a_trim_joins_at_the_new_cut(self):
         update_item(self.project, self.first["id"], {"out": 110}, ripple=True)
         store.refresh_link(self.project, self.clip)
-        # 110 moves back onto the grid at 107, and the source stops 9 frames inside the frames now held.
-        self.assertEqual(self.clip["link"]["a"]["last"], 107)
-        self.assertEqual(self.first["out"], 98)
+        # The user's trimmed out (110) stays exact, and the source stops 9 frames inside the frames now held.
+        self.assertEqual(self.clip["link"]["a"]["last"], 110)
+        self.assertEqual(self.first["out"], 101)
         self.assertEqual(self.item["start"], item_end(self.first))
         self.assertFalse(store.is_stale(self.project, self.clip))
 

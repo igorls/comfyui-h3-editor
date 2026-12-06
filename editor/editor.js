@@ -19,6 +19,7 @@ const STAGES = { 10: "Reading the prompt", 15: "Sampling", 16: "Decoding the pic
   231: "Preparing clean refine model", 238: "Loading SAM 3.1", 239: "Isolating the character", 240: "Tracking subject mask (SAM 3.1)",
   245: "Applying edit mask", 246: "Applying refine edit mask", 248: "Checking character swap", 250: "Compositing source plate",
   260: "Slicing window 1", 261: "Slicing pose window 1", 270: "Loading extra cast angle",
+  280: "Tracking faces", 281: "Blending refined faces",
   31: "Loading RelayVSR 2x", 33: "Preparing RelayVSR 2x", 34: "Upscaling 2x (RelayVSR)", 35: "Decoding RelayVSR 2x", 36: "Finishing 2x size",
   82: "Enlarging", 83: "Enlarging", 86: "Preparing realism refine sampler", 90: "Refining at final size", 91: "Decoding the final picture", 18: "Assembling", 19: "Saving" };
 // The nodes that report steps: the first pass, a final's refine pass, RelayVSR, and windowed relay samplers.
@@ -598,12 +599,12 @@ function snapIn(start, hold, most) {
   return snapped + hold <= most ? snapped : start;
 }
 
-// Where the frames a new linked clip holds end, or start, for it to hold latents: the end it carries on from moves
-// back and the start it arrives at moves forward, by 16 frames at most. Imported footage has no latents and keeps
-// its cuts. joinSide does the same and moves the cuts; this only looks.
-function snappedCuts(item, mode, next) {
+// Where the frames a new linked clip holds end, or start. Untrimmed H3 takes are already on the 17-frame
+// latent grid; trimmed cuts stay exact by default (snap = false) so extending never silently drops up to 16 frames.
+function snappedCuts(item, mode, next, snap = false) {
   const generated = (one) => clipOf(one.clip).kind !== "footage";
   const cuts = { in: item.in, out: item.out, nextIn: next ? next.in : null };
+  if (!snap) return cuts;
   if ((mode === "extend_after" || mode === "bridge") && generated(item)) cuts.out = snapOut(item.out, HOLD, item.in);
   if (mode === "extend_before" && generated(item)) cuts.in = snapIn(item.in, HOLD, item.out);
   if (mode === "bridge" && next && generated(next)) cuts.nextIn = snapIn(next.in, HOLD, next.out);
@@ -619,9 +620,9 @@ function moveCut(item, key, frame) {
 }
 
 // Mirrors join_side in project.py: join one side of a link to its source where the source is cut now. The held
-// frames end at that cut, or start at it, moved onto the latent's grid unless snap is off. The source is then cut
+// frames end at that cut, or start at it (keeping trimmed cuts exact unless snap is true). The source is then cut
 // a handover inside them, and the linked clip plays the rest of them itself.
-function joinSide(link, key, item, snap = true) {
+function joinSide(link, key, item, snap = false) {
   const tail = isTail(link, key);
   const snaps = snap && clipOf(item.clip).kind !== "footage";
   const side = sideOf(item);
@@ -3224,6 +3225,42 @@ function closeGap() {
   showFrame();
 }
 
+// Mirrors restore_handover in project.py: give back the handover frames a linked clip took from its touching
+// source(s) when that linked clip is removed from the timeline. Expects item to already be removed from timeline.
+function restoreHandover(item, clip = clipOf(item.clip)) {
+  const link = clip?.link;
+  const over = handoverOf(link);
+  if (!link || over <= 0) return { tail: 0, head: 0 };
+  let restoredTail = 0, restoredHead = 0;
+  const timeline = state.project.timeline;
+  for (const key of ["a", "b"]) {
+    const side = link[key];
+    if (!side || (key === "b" && arrivesOnPin(link))) continue;
+    const source = timeline.find((i) => i.id === side.item);
+    if (!source || source === item) continue;
+    const take = activeTake(clipOf(source.clip));
+    if (!take || take.file !== side.file) continue;
+    const tail = isTail(link, key);
+    if (tail ? itemEnd(source) !== item.start : itemEnd(item) !== source.start) continue;
+    const [which, frame] = sideCut(link, key);
+    if (source[which] !== frame) continue;
+    const target = tail ? side.last : side.first;
+    if (target < 0 || target > (take.frames || 0)) continue;
+    const delta = itemLength({ ...source, [which]: target }) - itemLength(source);
+    if (delta <= 0 || (!tail && source.start < delta)) continue;
+    const spanStart = tail ? itemEnd(source) : source.start - delta;
+    const spanEnd = spanStart + delta;
+    if (timeline.some((other) => other !== source && other.start < spanEnd && itemEnd(other) > spanStart)) continue;
+    source[which] = target;
+    if (tail) restoredTail += delta;
+    else {
+      source.start -= delta;
+      restoredHead += delta;
+    }
+  }
+  return { tail: restoredTail, head: restoredHead };
+}
+
 function rippleDelete() {
   const item = state.project.timeline.find((i) => i.id === state.item);
   if (!item) {
@@ -3234,8 +3271,13 @@ function rippleDelete() {
   const end = itemEnd(item);
   const shift = itemLength(item) - (item.transition?.frames || 0);
   state.project.timeline = state.project.timeline.filter((i) => i !== item);
-  for (const other of state.project.timeline) {
-    if (other.start >= end - (other.transition?.frames || 0)) other.start -= shift;
+  const restored = restoreHandover(item);
+  const netShift = shift - restored.tail - restored.head;
+  if (netShift > 0) {
+    const threshold = end - restored.head;
+    for (const other of state.project.timeline) {
+      if (other.start >= threshold - (other.transition?.frames || 0)) other.start -= netShift;
+    }
   }
   state.item = null;
   save();
@@ -3302,6 +3344,7 @@ function clipStatus(clip) {
   if (clip.kind === "footage" && !take?.edit && take?.quality !== "draft" && !take?.final_ranges?.length) return { kind: "", text: "Footage" };
   if (isStale(clip)) return { kind: "danger", text: "Source changed" };
   const quality = take.upscaled ? "Upscaled"
+    : take.face_fixed ? "Face-fixed"
     : take.quality === "final" && take.final_ranges?.length ? "Partial final"
     : take.quality === "final" ? "Final" : "Draft";
   return { kind: "", text: clip.takes.length > 1 ? quality + ", take " + (clip.takes.indexOf(take) + 1) + " of " + clip.takes.length : quality };
@@ -3454,15 +3497,16 @@ function deleteClip(clip) {
   }
   checkpoint();
   if (state.source === clip.id) setSource(null);
-  const placed = state.project.timeline.some((i) => i.clip === clip.id);
-  state.project.clips = state.project.clips.filter((c) => c !== clip);
+  const placed = state.project.timeline.filter((i) => i.clip === clip.id);
   state.project.timeline = state.project.timeline.filter((i) => i.clip !== clip.id);
+  for (const item of placed) restoreHandover(item, clip);
+  state.project.clips = state.project.clips.filter((c) => c !== clip);
   if (state.project.notes) state.project.notes = state.project.notes.filter((n) => n.clip !== clip.id);
   if (state.clip === clip.id) state.clip = null;
   if (!state.project.timeline.some((i) => i.id === state.item)) state.item = null;
   save();
   renderAll();
-  toast("Deleted " + clip.name + (placed ? " and took it off the timeline" : "") + ".", false, undoAction);
+  toast("Deleted " + clip.name + (placed.length ? " and took it off the timeline" : "") + ".", false, undoAction);
 }
 
 function trashButton(label, onClick) {
@@ -6323,6 +6367,7 @@ function drawInspector() {
     const actions = document.createElement("div");
     actions.className = "actions";
     let upscale = null;
+    let faceFix = null;
     if (job) {
       const progress = document.createElement("p");
       progress.className = "foot-status";
@@ -6330,7 +6375,7 @@ function drawInspector() {
       progress.textContent = status.text;
       const cancel = document.createElement("button");
       cancel.className = "quiet";
-      cancel.textContent = job.upscaled ? "Cancel upscale" : "Cancel render";
+      cancel.textContent = job.upscaled ? "Cancel upscale" : job.face_fixed ? "Cancel face fix" : "Cancel render";
       cancel.onclick = () => cancelJob(job);
       actions.append(cancel);
       foot.append(progress);
@@ -6354,9 +6399,11 @@ function drawInspector() {
         }
       }
       upscale = upscaleControls(clip);
+      faceFix = faceDetailControls(clip);
     }
     if (actions.childElementCount) foot.append(actions);
     if (upscale) foot.append(upscale);
+    if (faceFix) foot.append(faceFix);
     if (foot.childElementCount) parts.push(foot);
     panel.replaceChildren(...parts);
     return;
@@ -6481,6 +6528,7 @@ function drawInspector() {
   const actions = document.createElement("div");
   actions.className = "actions";
   let upscale = null;
+  let faceFix = null;
   if (job) {
     const progress = document.createElement("p");
     progress.className = "foot-status";
@@ -6488,36 +6536,45 @@ function drawInspector() {
     progress.textContent = status.text;
     const cancel = document.createElement("button");
     cancel.className = "quiet";
-    cancel.textContent = "Cancel render";
+    cancel.textContent = job.face_fixed ? "Cancel face fix" : "Cancel render";
     cancel.addEventListener("click", () => cancelJob(job));
     actions.append(cancel);
     foot.append(progress);
   } else {
-    const primaryQuality = clip.takes.length ? "final" : "draft";
-    for (const [quality, label] of [["draft", "Render draft"], ["final", "Render final"]]) {
-      const button = document.createElement("button");
-      button.className = quality === primaryQuality ? "primary" : "quiet";
-      button.textContent = label;
-      button.addEventListener("click", () => renderClip(clip, quality));
-      actions.append(button);
-    }
-    if (!finishOff(clip, placed)) {
-      const shown = activeTake(clip);
-      const range = finishRange(clip, shown, placed);
+    const plan = inspectorRenderPlan(clip, placed);
+    const shown = activeTake(clip);
+    if (plan.canFinish || plan.sharpDraftBlocked) {
+      const range = plan.canFinish ? finishRange(clip, shown, placed) : null;
       const finish = document.createElement("button");
-      finish.className = "quiet";
+      finish.className = plan.primaryAction === "finish" ? "primary" : "quiet";
+      finish.disabled = !plan.canFinish;
       finish.textContent = range?.partial ? "Finish this part" : "Finish draft";
-      finish.title = shown?.sprite ? "Refine this sprite at 512 × 768 with its saved loop timing, scale and pivot."
+      finish.title = !plan.canFinish ? plan.finishReason
+        : shown?.sprite ? "Refine this sprite at 512 × 768 with its saved loop timing, scale and pivot."
         : range?.partial ? "Refine only " + timecode(range.a) + " – " + timecode(range.b - 1) + " from this draft's latents and splice it into the take."
         : "Make a final from the draft you see: the same shot, framing, motion and sound, redrawn at the selected Final size. "
           + "Only the final's last steps run, so it is faster than Render final, and there is no new seed to hope for.";
-      finish.addEventListener("click", () => finishDraft(clip, placed));
+      if (plan.canFinish) finish.addEventListener("click", () => finishDraft(clip, placed));
       actions.append(finish);
     }
+    for (const [quality, label] of [["draft", "Render draft"], ["final", "Render final"]]) {
+      const button = document.createElement("button");
+      button.className = quality === plan.primaryAction ? "primary" : "quiet";
+      button.textContent = label;
+      button.title = quality === "draft"
+        ? "Render a new draft take at Draft size (uses a fresh seed unless Seed is set)."
+        : plan.canFinish
+          ? "Render a brand-new final take from scratch at Final size (uses a fresh seed unless Seed is set). Use Finish draft to keep the current draft."
+          : "Render a new final take from scratch at Final size (uses a fresh seed unless Seed is set).";
+      button.addEventListener("click", () => renderClip(clip, quality));
+      actions.append(button);
+    }
     upscale = upscaleControls(clip);
+    faceFix = faceDetailControls(clip);
   }
   foot.append(actions);
   if (upscale) foot.append(upscale);
+  if (faceFix) foot.append(faceFix);
   parts.push(foot);
   panel.replaceChildren(...parts);
 }
@@ -6602,6 +6659,62 @@ function upscaleControls(clip) {
   upscale.setAttribute("aria-label", "Upscale this take");
   upscale.append(which, detail, button, note);
   return upscale;
+}
+
+function faceDetailControls(clip) {
+  const shown = activeTake(clip);
+  if (!shown || clip.sprite || (!["final", "footage"].includes(shown.quality) && clip.kind !== "footage")) return null;
+  const remembered = (key, fallback) => {
+    try {
+      return localStorage.getItem(key) || fallback;
+    } catch (_) {
+      return fallback;
+    }
+  };
+  const remember = (key, value) => {
+    try {
+      localStorage.setItem(key, value);
+    } catch (_) {}
+  };
+  const strength = document.createElement("select");
+  strength.setAttribute("aria-label", "Face fix strength");
+  const kept = remembered("h3.faceDetailStrength", "balanced");
+  const presets = [
+    ["light", "Light face fix", "3 steps (0.675): stays closest to original expression and lighting."],
+    ["balanced", "Balanced face fix", "4 steps (0.76): crisp identity recovery with clean head and collar lock."],
+    ["strong", "Strong face fix", "4 steps (0.82): strongest rebuild for severely distorted tiny faces."],
+  ];
+  for (const [value, label, tip] of presets) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    option.title = tip;
+    option.selected = value === kept;
+    strength.append(option);
+  }
+  const updateTip = () => {
+    const row = presets.find(([v]) => v === strength.value) || presets[1];
+    strength.title = row[2];
+  };
+  updateTip();
+  strength.addEventListener("change", () => {
+    remember("h3.faceDetailStrength", strength.value);
+    updateTip();
+  });
+  const button = document.createElement("button");
+  button.className = "quiet";
+  button.textContent = "Fix faces";
+  const hasCast = Boolean((clip.cast || []).some((id) => (state.project?.cast || []).some((c) => c.id === id && c.file)));
+  button.title = "Track small faces in this take, refine a 512 × 512 head-and-shoulders crop with H3"
+    + (hasCast ? " anchored to your Cast portrait" : "")
+    + ", and blend it back seamlessly.";
+  button.addEventListener("click", () => renderClip(clip, "face_detail", strength.value));
+  const row = document.createElement("div");
+  row.className = "actions upscale-row";
+  row.setAttribute("role", "group");
+  row.setAttribute("aria-label", "Fix small faces in this take");
+  row.append(strength, button);
+  return row;
 }
 
 const SAVED_FIELDS = ["action", "camera", "speaker", "dialogue", "sound", "music", "seconds", "cast", "track", "style_markers", "mid_guides", "sprite", "motion"];
@@ -6757,6 +6870,7 @@ function takeParamSections(clip, take) {
     Array.isArray(size) && size.length >= 2 ? { key: "size", label: "Size", value: size[0] + " × " + size[1] } : null,
     take.frames ? { key: "frames", label: "Duration", value: take.frames + " frames (" + (take.frames / FPS).toFixed(2) + "s)" } : null,
     take.finished ? { key: "finished", label: "Finished from", value: "Take " + ((clip.takes.findIndex((t) => t.id === take.finished) + 1) || take.finished) } : null,
+    take.face_fixed ? { key: "face_fixed", label: "Faces refined from", value: "Take " + ((clip.takes.findIndex((t) => t.id === take.face_fixed) + 1) || take.face_fixed) + (take.face_strength ? " (" + take.face_strength + ")" : "") } : null,
     take.upscaler ? { key: "upscaler_name", label: "Video upscaler", value: take.upscaler + (take.detail !== undefined ? " (detail " + take.detail + ")" : "") } : null,
     m.video_upscaler ? { key: "video_upscaler", label: "Upscaler model", value: m.video_upscaler } : null,
     take.edit ? { key: "edit", label: "Edit", value: (take.edit.motion ? "Motion transfer" : "Prompt edit") + (take.edit.prompt ? " · " + take.edit.prompt : "") } : null,
@@ -9949,11 +10063,11 @@ function renderTimeline() {
     mark.className = "soft-mark drift-mark";
     mark.style.left = px(row.item.start + (itemEnd(row.item) - row.item.start) / 2) + "px";
     mark.textContent = "Drift";
-    const amount = Math.round(Math.abs(found.drift.change) * 100);
+    const parts = driftReasons(found.drift);
     const first = state.project.timeline.find((item) => item.id === found.drift.root);
     mark.title = clipOf(row.item.clip).name + " has drifted from " + (first ? clipOf(first.clip).name : "the take its shot began with")
-      + ": its picture is " + amount + "% " + (found.drift.change > 0 ? "harsher, which shows as shine and deeper lines on a face" : "softer")
-      + ". Each extension adds to it on this model. Render these lines as a clip of their own from a first frame, or render the shot on a model that holds it.";
+      + ": " + parts.join(", ")
+      + ". Each extension adds to it on this model. Render a longer single take (up to 20s), start a fresh shot, or use a model that holds it.";
     mark.setAttribute("aria-label", mark.title);
     mark.addEventListener("pointerdown", (event) => event.stopPropagation());
     mark.addEventListener("click", () => {
@@ -10166,7 +10280,7 @@ function findings() {
     const name = clipOf(row.item.clip).name;
     if (fine.drift && fine.drift.drifted) {
       found.push({ sev: "bad", badge: "Drift", word: true, frame: row.item.start, title: name + " has drifted",
-        detail: Math.round(Math.abs(fine.drift.change) * 100) + "% " + (fine.drift.change > 0 ? "harsher" : "softer") + " than where its shot began",
+        detail: driftReasons(fine.drift).join(", ") + " than where its shot began",
         act: jumpTo(row.item, row.item.start) });
     }
     if (fine.soft) {
@@ -10211,6 +10325,26 @@ function renderChecks() {
   if (!$("checksPanel").matches(":popover-open")) return;
   $("checksList").replaceChildren(...(found.length ? found.map(checkRow) : [Object.assign(document.createElement("p"), {
     className: "checks-empty", textContent: checked() ? "Nothing to look at. Every rendered cut scores well and no take stops, drifts or goes soft." : "The cut is still being measured." })]));
+}
+
+function driftReasons(drift) {
+  const parts = [];
+  const texLimit = typeof drift.limit === "number" ? drift.limit : 0.1;
+  if (typeof drift.change === "number" && Math.abs(drift.change) >= texLimit) {
+    parts.push(Math.round(Math.abs(drift.change) * 100) + "% " + (drift.change > 0 ? "harsher" : "softer"));
+  }
+  const lumaLimit = typeof drift.luma_limit === "number" ? drift.luma_limit : 0.12;
+  if (typeof drift.luma_change === "number" && Math.abs(drift.luma_change) >= lumaLimit) {
+    parts.push(Math.round(Math.abs(drift.luma_change) * 100) + "% " + (drift.luma_change < 0 ? "darker" : "brighter"));
+  }
+  const burnLimit = typeof drift.burn_limit === "number" ? drift.burn_limit : 0.08;
+  if (typeof drift.burn_change === "number" && drift.burn_change >= burnLimit) {
+    parts.push("+" + Math.round(drift.burn_change * 100) + "% crushed shadows");
+  }
+  if (!parts.length && typeof drift.change === "number") {
+    parts.push(Math.round(Math.abs(drift.change) * 100) + "% " + (drift.change > 0 ? "harsher" : "softer"));
+  }
+  return parts;
 }
 
 function checkRow(f) {
@@ -12773,7 +12907,9 @@ function removeSelected() {
     return;
   }
   checkpoint();
+  const item = state.project.timeline.find((i) => i.id === state.item);
   state.project.timeline = state.project.timeline.filter((i) => i.id !== state.item);
+  if (item) restoreHandover(item);
   state.item = null;
   save();
   renderTimeline();
@@ -12809,8 +12945,8 @@ function itemActions(item) {
     ? [finishRow] : [];
   const render = clip.kind === "footage" ? [] : [
     act("Render draft", () => renderClip(clip, "draft"), { off: busy ? clip.name + " is rendering" : "" }),
-    act("Render final", () => renderClip(clip, "final"), { off: busy ? clip.name + " is rendering" : "" }),
     finishRow,
+    act("Render final", () => renderClip(clip, "final"), { off: busy ? clip.name + " is rendering" : "" }),
     "-",
     act(String(clip.action || "").trim() ? "Rewrite with a language model" : "Write with a language model", () => openRewrite(clip)),
     "-",
@@ -12837,8 +12973,8 @@ function clipActions(clip) {
     ? [finishRow] : [];
   const render = clip.kind === "footage" ? [] : [
     act("Render draft", () => renderClip(clip, "draft"), { off: busy ? clip.name + " is rendering" : "" }),
-    act("Render final", () => renderClip(clip, "final"), { off: busy ? clip.name + " is rendering" : "" }),
     finishRow,
+    act("Render final", () => renderClip(clip, "final"), { off: busy ? clip.name + " is rendering" : "" }),
     "-",
     act(String(clip.action || "").trim() ? "Rewrite with a language model" : "Write with a language model", () => openRewrite(clip)),
     "-",
@@ -13930,6 +14066,15 @@ function finishOff(clip, item) {
   return "";
 }
 
+function inspectorRenderPlan(clip, placed) {
+  const finishReason = finishOff(clip, placed);
+  const canFinish = !finishReason;
+  const shown = activeTake(clip);
+  const sharpDraftBlocked = Boolean(finishReason && shown?.quality === "draft" && state.project?.sizes?.final === "sharp");
+  const primaryAction = canFinish ? "finish" : (clip.takes?.length ? "final" : "draft");
+  return { primaryAction, canFinish, finishReason, sharpDraftBlocked };
+}
+
 function finishDraft(clip, item) {
   const shown = activeTake(clip);
   const range = finishRange(clip, shown, item);
@@ -13941,7 +14086,7 @@ async function renderClip(clip, quality, detail, upscaler, edit, seed, part) {
   const folder = state.folder;
   if (jobFor(clip.id)) return;
   const shown = activeTake(clip);
-  if (!edit && quality !== "upscale" && !(quality === "finish" && (shown?.sprite || shown?.edit)) && !clip.motion && !clip.action.trim()) {
+  if (!edit && quality !== "upscale" && quality !== "face_detail" && !(quality === "finish" && (shown?.sprite || shown?.edit)) && !clip.motion && !clip.action.trim()) {
     selectClip(clip.id);
     toast("Describe what happens in " + clip.name + " before rendering it.", true);
     return;
@@ -15037,11 +15182,26 @@ let batchRendering = false;
 async function renderTimelineClips(quality) {
   if (batchRendering) return;
   const folder = state.folder;
-  const waiting = sorted().map((i) => clipOf(i.clip)).filter((c, i, all) => c && c.kind !== "footage" && all.indexOf(c) === i
-    && (quality === "draft" ? !c.takes.length : activeTake(c)?.quality !== "final"));
-  if (!waiting.length) return toast(quality === "draft" ? "Every clip on the timeline already has a render." : "Every generated clip on the timeline already shows a final.");
-  const ready = waiting.filter((c) => (c.action.trim() || c.motion) && !jobFor(c.id));
-  const blank = waiting.filter((c) => !c.action.trim() && !c.motion);
+  const unique = sorted().map((i) => clipOf(i.clip)).filter((c, i, all) => c && c.kind !== "footage" && all.indexOf(c) === i);
+  let waiting;
+  if (quality === "finish") {
+    const drafts = unique.filter((c) => {
+      const shown = activeTake(c);
+      return Boolean(shown && (shown.quality === "draft" || (shown.quality === "final" && shown.final_ranges?.length)));
+    });
+    if (!drafts.length) return toast("No timeline clips currently show a draft to finish.");
+    waiting = drafts.filter((c) => !finishOff(c, null));
+    if (!waiting.length) {
+      const reason = finishOff(drafts[0], null);
+      return toast(reason || "No timeline drafts can be finished right now.", true);
+    }
+  } else {
+    waiting = unique.filter((c) => (quality === "draft" ? !c.takes.length : activeTake(c)?.quality !== "final"));
+    if (!waiting.length) return toast(quality === "draft" ? "Every clip on the timeline already has a render." : "Every generated clip on the timeline already shows a final.");
+  }
+  const needsAction = (c) => !(quality === "finish" && (activeTake(c)?.sprite || activeTake(c)?.edit));
+  const ready = waiting.filter((c) => (!needsAction(c) || c.action.trim() || c.motion) && !jobFor(c.id));
+  const blank = waiting.filter((c) => needsAction(c) && !c.action.trim() && !c.motion);
   batchRendering = true;
   try {
     if (ready.length) {
@@ -15102,6 +15262,7 @@ async function cancelRenders(quality = null) {
 }
 
 $("renderAll").addEventListener("click", () => renderTimelineClips("draft"));
+$("finishDrafts").addEventListener("click", () => renderTimelineClips("finish"));
 $("renderFinals").addEventListener("click", () => renderTimelineClips("final"));
 $("cancelRenders").addEventListener("click", () => cancelRenders());
 $("cancelFinals").addEventListener("click", () => cancelRenders("final"));
@@ -15138,17 +15299,26 @@ async function openExporter() {
     return option;
   }));
   const scope = $("exporterSpan");
+  const format = $("exporterFormat");
+  const matte = $("exporterMatte");
+  format.value = "mp4";
+  matte.value = "flat";
   $("exporterSpanRow").hidden = !span;
   scope.value = span ? "range" : "all";
   if (span) scope.options[1].textContent = "Marked range, " + timecode(span.from) + " – " + timecode(span.to - 1);
-  scope.onchange = () => {
+  scope.onchange = format.onchange = matte.onchange = () => {
     const current = scope.value === "range" ? markedPlan : plan;
+    const alpha = format.value === "webm-alpha";
+    $("exporterMatteRow").hidden = !alpha;
+    $("exporterMatteHint").textContent = matte.value === "flat"
+      ? "Use a solid backdrop that reaches the frame edges. Foreground with the same color can be removed too."
+      : "Use for glow, sparks and other light on black. Dark areas become transparent.";
     const notes = [];
     if (current.drafts) notes.push(current.drafts + (current.drafts === 1 ? " clip is still a draft." : " clips are still drafts."));
     if (current.missing) notes.push(current.missing + (current.missing === 1 ? " clip has no rendered picture." : " clips have no rendered picture."));
     if (current.gaps) notes.push(current.gaps + (current.gaps === 1 ? " gap in the picture." : " gaps in the picture."));
     if (current.effects_stale) notes.push("Some effects were rendered before the picture below changed.");
-    $("exporterSummary").textContent = timecode(current.frames) + " (" + current.seconds + " seconds), " + current.clips + (current.clips === 1 ? " clip" : " clips") + ", with sound, as an MP4.";
+    $("exporterSummary").textContent = timecode(current.frames) + " (" + current.seconds + " seconds), " + current.clips + (current.clips === 1 ? " clip" : " clips") + ", with sound, as " + (alpha ? "a transparent WebM." : "an MP4.");
     $("exporterNotes").replaceChildren(...notes.map((text) => {
       const li = document.createElement("li");
       li.textContent = text;
@@ -15177,10 +15347,13 @@ async function runExport() {
   go.textContent = "Exporting";
   link.hidden = true;
   result.classList.remove("bad");
-  result.textContent = "Joining the clips. A long cut can take a minute or two.";
+  const format = $("exporterFormat").value;
+  result.textContent = format === "webm-alpha" ? "Joining the clips and extracting transparency."
+    : "Joining the clips. A long cut can take a minute or two.";
   try {
     const made = await postJson("/project/" + state.folder + "/export", {
       scale: Number($("exporterScale").value), quality: $("exporterQuality").value, name: $("exporterName").value.trim(),
+      format, ...(format === "webm-alpha" ? { matte: $("exporterMatte").value } : {}),
       ...($("exporterSpan").value === "range" ? { range: JSON.parse($("exporterSpan").dataset.range) } : {}),
     });
     link.href = viewUrl(made.filename, made.subfolder);

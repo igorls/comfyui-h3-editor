@@ -1678,6 +1678,8 @@ class LinkTest(unittest.TestCase):
         graph = render_graph(new_project("x"), "x", clip(link=link, seconds=2), "t1", "final", 3)
         self.assertEqual(graph["10"]["inputs"]["context_noise"], project_module.CONTEXT_NOISE)
         self.assertEqual(graph["80"]["inputs"]["context_noise"], project_module.CONTEXT_NOISE)
+        self.assertEqual(graph["10"]["inputs"]["audio_feather"], project_module.LINKED_AUDIO_FEATHER)
+        self.assertEqual(graph["80"]["inputs"]["audio_feather"], project_module.LINKED_AUDIO_FEATHER)
         # A clip that holds nothing has nothing to redraw.
         self.assertNotIn("context_noise", render_graph(new_project("x"), "x", clip(), "t1", "final", 3)["10"]["inputs"])
 

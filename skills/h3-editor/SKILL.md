@@ -403,6 +403,10 @@ reframe one placement. To review it against adjacent shots, use
 The file contains the composed picture and mixed sound, starting at timeline
 frame A and stopping before B.
 
+For a flat-backdrop cut, use `export PROJECT --format webm-alpha --out cut.webm`. This keys the rendered cut after composition.
+Use `--matte light` for a light plate on black. Its glow and sparks stay partially transparent, and dark objects in that
+mode become transparent too. Check the result over light and dark backgrounds before delivering it.
+
 `python scripts/h3.py summary PROJECT` shows the timeline with timecodes, item and clip
 ids, and each clip's state. Before you export, check:
 

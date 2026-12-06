@@ -99,6 +99,25 @@ class DriftTest(unittest.TestCase):
     def test_a_take_with_nothing_to_measure_is_not_judged(self):
         self.assertEqual(detail.drifting([("a", None, None), ("b", "a", 0.02), ("c", "a", None)]), {})
 
+    def test_luma_and_shadow_burn_are_caught_as_drift(self):
+        bright = np.full((40, 40), 0.5, dtype=np.float32)
+        dark = np.full((40, 40), 0.02, dtype=np.float32)
+        self.assertAlmostEqual(detail.luma(bright), 0.5, places=5)
+        self.assertAlmostEqual(detail.shadows(bright), 0.0, places=5)
+        self.assertAlmostEqual(detail.shadows(dark), 1.0, places=5)
+        rows = [
+            ("root", None, {"texture": 0.02, "luma": 0.50, "shadows": 0.02}),
+            ("ok", "root", {"texture": 0.0205, "luma": 0.48, "shadows": 0.04}),
+            ("darker", "root", {"texture": 0.02, "luma": 0.40, "shadows": 0.05}),
+            ("burned", "root", {"texture": 0.02, "luma": 0.47, "shadows": 0.14}),
+        ]
+        found = detail.drifting(rows)
+        self.assertFalse(found["ok"]["drifted"])
+        self.assertTrue(found["darker"]["drifted"])
+        self.assertAlmostEqual(found["darker"]["luma_change"], -0.2, places=3)
+        self.assertTrue(found["burned"]["drifted"])
+        self.assertAlmostEqual(found["burned"]["burn_change"], 0.12, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

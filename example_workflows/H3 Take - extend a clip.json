@@ -704,6 +704,16 @@
      "link": null
     },
     {
+     "localized_name": "context_noise",
+     "name": "context_noise",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "context_noise"
+     },
+     "link": null
+    },
+    {
      "localized_name": "audio_hold",
      "name": "audio_hold",
      "type": "COMBO",
@@ -772,6 +782,7 @@
     0,
     "av",
     0,
+    0.95,
     "span",
     8,
     "match"
@@ -790,6 +801,7 @@
     "keep": 0,
     "align": "av",
     "video_feather": 0,
+    "context_noise": 0.95,
     "audio_hold": "span",
     "audio_feather": 8,
     "ref_image_size": "match"

@@ -1164,3 +1164,118 @@ test("screenToTilePoint maps zoomed and panned canvas coordinates accurately int
   assert.equal(outside.y, 128);
   assert.ok(outside.u < 0 && outside.v > 1);
 });
+
+test("inspectorRenderPlan promotes Finish draft when a draft is active and flags Sharp blocks", () => {
+  const draftClip = { id: "c1", action: "Walk", takes: [{ id: "t1", quality: "draft", frames: 124 }], active: "t1" };
+  const finalClip = { id: "c2", action: "Walk", takes: [{ id: "t2", quality: "final", frames: 124 }], active: "t2" };
+  const blankClip = { id: "c3", action: "Walk", takes: [], active: null };
+  const c = vm.createContext({
+    state: { project: { sizes: {} }, range: null },
+    viewing: () => false,
+    activeTake: (clip) => clip.takes.find((t) => t.id === clip.active) || clip.takes.at(-1) || null,
+    speedOf: () => 1,
+    itemEnd: (item) => item.start + (item.out - item.in),
+    boundedRange: (range, frames) => ({ a: Math.max(0, range.a), b: Math.min(frames, range.b) }),
+    takeRangeStatus: (take) => (take.quality === "final" ? "final" : "draft"),
+  });
+  functions(c, ["finishRange", "finishOff", "inspectorRenderPlan"]);
+
+  assert.equal(c.inspectorRenderPlan(blankClip, null).primaryAction, "draft");
+  assert.equal(c.inspectorRenderPlan(finalClip, null).primaryAction, "final");
+
+  const onDraft = c.inspectorRenderPlan(draftClip, null);
+  assert.equal(onDraft.primaryAction, "finish");
+  assert.equal(onDraft.canFinish, true);
+  assert.equal(onDraft.sharpDraftBlocked, false);
+
+  c.state.project.sizes.final = "sharp";
+  const onSharp = c.inspectorRenderPlan(draftClip, null);
+  assert.equal(onSharp.primaryAction, "final");
+  assert.equal(onSharp.canFinish, false);
+  assert.equal(onSharp.sharpDraftBlocked, true);
+  assert.match(onSharp.finishReason, /Final size/);
+});
+
+test("batch finish queues quality=finish only for finishable drafts and surfaces Sharp blocks", async () => {
+  const { c, calls } = batch();
+  const toasts = [];
+  c.toast = (msg, err) => toasts.push({ msg, err });
+  c.finishOff = (clip) => {
+    const shown = c.activeTake(clip);
+    if (!shown || shown.quality !== "draft") return "Choose a draft take to finish";
+    if (c.state.project.sizes?.final === "sharp") return "Choose Full, Large, Medium, Small or your own Final size to finish a draft";
+    return "";
+  };
+
+  await c.renderTimelineClips("finish");
+  assert.equal(JSON.stringify(calls[0].body.ops.map(({ clip, quality }) => [clip, quality])), '[["a","finish"]]');
+
+  calls.length = 0;
+  c.state.project.sizes = { final: "sharp" };
+  await c.renderTimelineClips("finish");
+  assert.equal(calls.length, 0);
+  assert.equal(toasts.at(-1)?.err, true);
+  assert.match(toasts.at(-1)?.msg || "", /Final size/);
+});
+
+test("joinSide keeps trimmed cuts exact and restoreHandover restores frames on removal", () => {
+  const clips = [
+    { id: "c1", name: "Clip 1", kind: "generated", takes: [{ id: "t1", file: "t1.mp4", subfolder: "s", frames: 124 }], active: "t1" },
+    { id: "c2", name: "Clip 2", kind: "generated", takes: [{ id: "t2", file: "t2.mp4", subfolder: "s", frames: 124 }], active: "t2" },
+  ];
+  const timeline = [
+    { id: "i1", clip: "c1", start: 0, in: 0, out: 100 },
+    { id: "i2", clip: "c2", start: 100, in: 0, out: 124 },
+  ];
+  const c = vm.createContext({
+    HOLD: 39, END_HOLD: 22, HANDOVER: 9, CYCLE: 17,
+    state: { project: { clips, timeline }, item: null },
+    clipOf: (id) => clips.find((clip) => clip.id === id),
+    activeTake: (clip) => clip?.takes?.at(-1) || null,
+    speedOf: () => 1,
+    itemLength: (item) => item.out - item.in,
+    itemEnd: (item) => item.start + (item.out - item.in),
+    arrivesOnPin: (link) => Boolean(link) && link.mode === "bridge" && link.arrive === "pin",
+    endHold: (link) => link.end_hold || link.hold,
+    handoverOf: (link) => (link && link.handover) || 0,
+    isTail: (link, key) => key === "a" && link.mode !== "extend_before",
+    checkpoint() {}, save() {}, renderTimeline() {}, showFrame() {}, toast() {},
+  });
+  functions(c, ["sideOf", "sideCut", "shiftFrom", "snapOut", "snapIn", "moveCut", "joinSide", "restoreHandover", "rippleDelete"]);
+
+  const link = { mode: "extend_after", hold: 39, handover: 9 };
+  c.joinSide(link, "a", timeline[0]);
+  // Trimmed out=100 stays exact (no silent snap back to 90), and source stops 9 frames inside for handover.
+  assert.equal(link.a.last, 100);
+  assert.equal(timeline[0].out, 91);
+
+  const extClip = { id: "cx", name: "After Clip 1", takes: [], active: null, link };
+  clips.push(extClip);
+  const extItem = { id: "ix", clip: "cx", start: 91, in: 30, out: 141 };
+  timeline[1].start = 91 + 111;
+  timeline.push(extItem);
+
+  c.state.item = "ix";
+  c.rippleDelete();
+  assert.equal(c.state.project.timeline.length, 2);
+  assert.equal(c.state.project.timeline[0].out, 100);
+  assert.equal(c.state.project.timeline[1].start, 100);
+});
+
+test("face_detail stages map cleanly and renderClip allows empty action on footage", async () => {
+  const { c, calls } = batch();
+  c.state.project.clips[3].takes = [{ id: "tf", quality: "footage", frames: 124 }];
+  c.state.project.clips[3].action = "";
+  c.state.jobs = new Map();
+  c.updateQueue = () => {};
+  c.renderAll = () => {};
+  c.postJson = async (path, body) => { calls.push({ path, body }); return { job: { id: "j1", clip: body.clip }, project: c.state.project }; };
+  functions(c, ["stageForNode", "renderClip"]);
+  c.STAGES = { 280: "Tracking faces", 281: "Blending refined faces" };
+  assert.equal(c.stageForNode(280), "Tracking faces");
+  assert.equal(c.stageForNode(281), "Blending refined faces");
+  await c.renderClip(c.state.project.clips[3], "face_detail", "balanced");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.quality, "face_detail");
+  assert.equal(calls[0].body.detail, "balanced");
+});

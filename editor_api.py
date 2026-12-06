@@ -16,6 +16,7 @@ from aiohttp import web
 
 import folder_paths
 
+from . import alpha_video
 from . import archive
 from . import hold_cache
 from . import fetch
@@ -1543,12 +1544,12 @@ async def score_detail(data):
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
             return None
 
-    async def harsh(item, path):
+    async def look(item, path):
         try:
-            key = (path, os.path.getmtime(path), item["in"], item["out"], "texture")
+            key = (path, os.path.getmtime(path), item["in"], item["out"], "look")
             if key not in FINE_SCORES:
                 async with gate:
-                    FINE_SCORES[key] = await asyncio.to_thread(finescore.clip_texture, path, item["in"], item["out"], media.command)
+                    FINE_SCORES[key] = await asyncio.to_thread(finescore.clip_look, path, item["in"], item["out"], media.command)
             return FINE_SCORES[key]
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
             return None
@@ -1560,15 +1561,16 @@ async def score_detail(data):
     roots = {item["id"]: first_item.get(shot_root(data, item["clip"])) for item, _, _ in shown}
     chained = {key for key, root in roots.items() if root and root != key} | {root for key, root in roots.items() if root and root != key}
     values = await asyncio.gather(*[one(item, path) for item, path, _ in shown])
-    textures = await asyncio.gather(*[harsh(item, path) if item["id"] in chained else asyncio.sleep(0) for item, path, _ in shown])
+    looks = await asyncio.gather(*[look(item, path) if item["id"] in chained else asyncio.sleep(0) for item, path, _ in shown])
     found = finescore.soft_clips([(item["id"], value, item["out"] - item["in"]) for (item, _, _), value in zip(shown, values)])
     moved = finescore.drifting([(item["id"], roots[item["id"]] if roots[item["id"]] != item["id"] else None, value)
-                                for (item, _, _), value in zip(shown, textures)])
+                                for (item, _, _), value in zip(shown, looks)])
     clips = []
     for row, (item, _, _) in zip(found["clips"], shown):
         row = dict(row, item=row.pop("id"), at=item["start"])
         if row["item"] in moved:
-            row["drift"] = dict(moved[row["item"]], limit=finescore.DRIFT)
+            row["drift"] = dict(moved[row["item"]], limit=finescore.DRIFT,
+                                luma_limit=finescore.LUMA_DRIFT, burn_limit=finescore.BURN_DRIFT)
         clips.append(row)
     return {"level": found["level"], "size": [width, height], "clips": clips}
 
@@ -3920,6 +3922,13 @@ async def export(request):
     body = body if isinstance(body, dict) else {}
     scale = body.get("scale", 1.0)
     quality = body.get("quality") or "high"
+    format_ = body.get("format", "mp4")
+    matte = body.get("matte", "flat")
+    if format_ not in ("mp4", "webm-alpha"):
+        raise web.HTTPBadRequest(text="export format is mp4 or webm-alpha")
+    transparent = format_ == "webm-alpha"
+    if matte not in alpha_video.MATTES or ("matte" in body and not transparent):
+        raise web.HTTPBadRequest(text="alpha matte is flat or light, and needs webm-alpha")
     if scale not in store.EXPORT_SCALES or quality not in store.EXPORT_QUALITY:
         raise web.HTTPBadRequest(text="scale is one of %s and quality one of %s" % (
             ", ".join("%g" % s for s in store.EXPORT_SCALES), ", ".join(store.EXPORT_QUALITY)))
@@ -3927,6 +3936,8 @@ async def export(request):
         plan = store.export_plan(data, scale, span=body.get("range"))
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error))
+    if transparent:
+        plan.update(format=format_, matte=matte)
     if body.get("plan"):
         return web.json_response({"plan": plan, "name": name})
     paths = {}
@@ -3938,7 +3949,10 @@ async def export(request):
     os.makedirs(folder, exist_ok=True)
     # The file is named after the project, or after what the user typed, and numbered so nothing is overwritten.
     stem = store.slug(body["name"]) if str(body.get("name") or "").strip() else name
-    temporary = os.path.join(folder, ".export_%s.mp4" % uuid.uuid4().hex)
+    extension = "webm" if transparent else "mp4"
+    staged = os.path.join(folder, ".export_%s" % uuid.uuid4().hex)
+    temporary = staged + "." + extension
+    composed = staged + ".mkv" if transparent else temporary
     sound_paths = {}
     for sound in data.get("sounds") or []:
         try:
@@ -3959,22 +3973,39 @@ async def export(request):
         if os.path.exists(found):
             effect_paths[effect["id"]] = found
     try:
-        args = store.export_command(data, paths, temporary, scale=scale, quality=quality, sound_paths=sound_paths,
-                                    effect_paths=effect_paths, span=body.get("range"))
+        args = store.export_command(data, paths, composed, scale=scale, quality=quality, sound_paths=sound_paths,
+                                    effect_paths=effect_paths, span=body.get("range"), lossless=transparent)
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error))
     try:
+        if transparent:
+            await asyncio.to_thread(alpha_video.check_encoders, media.ffmpeg())
         await run(args)
+        if transparent:
+            mux = asyncio.create_task(asyncio.to_thread(
+                alpha_video.export_video, composed, temporary, plan["width"], plan["height"],
+                store.FPS, plan["frames"], quality, matte))
+            try:
+                await asyncio.shield(mux)
+            except asyncio.CancelledError:
+                # The worker owns its files until its subprocesses close them.
+                await asyncio.gather(mux, return_exceptions=True)
+                raise
         async with lock(name):
             number = 1
-            target = os.path.join(folder, "%s_%03d.mp4" % (stem, number))
+            target = os.path.join(folder, "%s_%03d.%s" % (stem, number, extension))
             while os.path.exists(target):
                 number += 1
-                target = os.path.join(folder, "%s_%03d.mp4" % (stem, number))
+                target = os.path.join(folder, "%s_%03d.%s" % (stem, number, extension))
             os.replace(temporary, target)
+    except ValueError as error:
+        raise web.HTTPBadRequest(text=str(error)) from error
+    except (OSError, RuntimeError) as error:
+        raise web.HTTPInternalServerError(text=str(error)) from error
     finally:
-        if os.path.exists(temporary):
-            os.remove(temporary)
+        for path in {composed, temporary}:
+            if os.path.exists(path):
+                os.remove(path)
     return web.json_response({
         "filename": os.path.basename(target),
         "subfolder": "%s/%s/exports" % (store.ROOT, name),

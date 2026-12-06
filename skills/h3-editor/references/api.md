@@ -48,7 +48,7 @@ except the two uploads.
 | `POST /project/{name}/asset` | multipart `file`: PNG, JPEG or WebP, or WAV, MP3, FLAC, M4A, OGG, OPUS, AAC | `{"file", "subfolder"}`, an asset. With `?sound=1` on a sound, also `seconds`, its length, and `peaks`, as `add_sound` needs |
 | `POST /project/{name}/grab` | `{"file", "subfolder", "frame"}`, a take's file and a frame of it | A picture asset |
 | `POST /project/{name}/grab_sound` | `{"file", "subfolder", "first", "last"}` in take frames | A WAV asset, 30 s at most |
-| `POST /project/{name}/export` | `{}`, or any of `range` (timeline frames `{"from":24,"to":48}`, exclusive end), `scale` (1, 0.75 or 0.5 of the rendered size), `quality` (`best`, `high`, the default, or `small`) and `name` (the file's name instead of the project's) | `{"filename", "subfolder", "bytes", "plan"}` in ComfyUI's output folder. With `"plan": true` nothing is made: `{"plan": {"width", "height", "frames", "seconds", "clips", "drafts", "missing", "gaps"}}` says what an export would hold |
+| `POST /project/{name}/export` | `{}`, or any of `range` (timeline frames `{"from":24,"to":48}`, exclusive end), `scale` (1, 0.75 or 0.5 of the rendered size), `quality` (`best`, `high`, the default, or `small`) and `name` (the file's name instead of the project's), optional `format` (`mp4` by default, or `webm-alpha`) and `matte` (`flat` by default or `light`, for `webm-alpha` only) | `{"filename", "subfolder", "bytes", "plan"}` in ComfyUI's output folder. With `"plan": true` nothing is made: `{"plan": {"width", "height", "frames", "seconds", "clips", "drafts", "missing", "gaps"}}` says what an export would hold |
 | `GET /project/{name}/history` | | `{"revisions": [{"revision", "time", "source", "clips", "frames"}]}`, newest first |
 | `POST /project/{name}/restore` | `{"revision", "if_revision"?}` | `{"revision", "summary"}`. Optionally guard the current revision with `if_revision`. A mismatch returns 409. |
 | `POST /sheet` | `{"filename", "subfolder", "frames"?, "first"?, "last"?, "count"?, "tile_width"?}` | `{"sheet", "picked", "frames"}`: a grid of frames saved beside the clip |
@@ -59,6 +59,10 @@ timeline frame, `place` (`false` keeps it off the timeline), and `bin`, the id o
 to file it in. Videos can be MP4, MOV,
 WebM, MKV, M4V or AVI. An upload is one file, 4 GiB at most. Put anything larger in
 ComfyUI's input folder and import it by name.
+
+Transparent export keys the composed RGB cut by frame. Use `flat` for a solid backdrop that reaches the picture edges, or
+`light` for light effects on black. The latter derives coverage from brightness, so solid dark objects may become transparent.
+The export is VP9 WebM with an alpha channel and mixed Opus audio. The FFmpeg build must support VP9 alpha and Opus.
 
 Download any output file with ComfyUI's own
 `GET /view?filename=...&subfolder=...&type=output`.

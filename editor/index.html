@@ -82,7 +82,8 @@
         <button id="renderMenuButton" class="quiet menu-button" aria-haspopup="menu" popovertarget="renderMenu">Render<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg></button>
         <div id="renderMenu" class="menu" popover role="menu" aria-label="Batch renders">
           <button id="renderAll" role="menuitem"><b>Render all drafts</b><span>Timeline clips that have no take yet</span></button>
-          <button id="renderFinals" role="menuitem"><b>Render all finals</b><span>Timeline clips whose selected take is not a final</span></button>
+          <button id="finishDrafts" role="menuitem"><b>Finish all drafts</b><span>Refine timeline drafts into finals, keeping each draft's shot</span></button>
+          <button id="renderFinals" role="menuitem"><b>Render all finals</b><span>Render new finals from scratch for non-final timeline clips</span></button>
           <button id="cancelFinals" role="menuitem" disabled><b>Cancel all finals</b><span>Stop queued and running finals in this project</span></button>
           <button id="cancelRenders" role="menuitem" disabled><b>Cancel all renders</b><span>Stop queued and running renders in this project</span></button>
         </div>
@@ -761,6 +762,17 @@
     <label class="choice" id="exporterSpanRow" hidden><span>Export</span><select id="exporterSpan"><option value="all">Whole timeline</option><option value="range">Marked range</option></select></label>
     <ul id="exporterNotes" class="exporter-notes"></ul>
     <label class="field"><span>File name</span><input id="exporterName" type="text" autocomplete="off" spellcheck="false"></label>
+    <label class="choice"><span>Format</span><select id="exporterFormat">
+      <option value="mp4">MP4</option>
+      <option value="webm-alpha">Transparent WebM</option>
+    </select></label>
+    <div id="exporterMatteRow" hidden>
+      <label class="choice"><span>Background</span><select id="exporterMatte">
+        <option value="flat">Flat backdrop</option>
+        <option value="light">Black light plate</option>
+      </select></label>
+      <p id="exporterMatteHint" class="hint"></p>
+    </div>
     <div class="halves">
       <label class="choice"><span>Size</span><select id="exporterScale"></select></label>
       <label class="choice"><span>Quality</span><select id="exporterQuality">

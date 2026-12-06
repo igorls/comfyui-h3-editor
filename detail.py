@@ -41,6 +41,9 @@ DROP = 0.5          # a drop is under this part of the file's level
 MIN = 1.0           # for at least this long, in seconds
 EMPTY = 0.02        # weaker edges than this (0..1 luma) is a picture with nothing to measure
 DRIFT = 0.10        # an extension has drifted when its texture is this much above or below its shot's first take
+LUMA_DRIFT = 0.12   # or when its mean brightness moves this much from its shot's first take
+LUMA_FLOOR = 0.04   # denominator floor so near-black shots do not divide by zero
+BURN_DRIFT = 0.08   # or when crushed-black pixels (<5% luma) rise by this share of the frame
 TEXTURE_WIDTH = 480 # the width texture is measured at, so the number does not depend on the size of the cut
 
 
@@ -142,8 +145,18 @@ def texture(y):
     return float(np.abs(y - block).mean())
 
 
-def clip_texture(path, first, last, command=plain, most=8, fps=24):
-    """The texture of frames first..last of a file, on a copy TEXTURE_WIDTH wide: the median of up to most samples."""
+def luma(y):
+    """Mean luma of one frame (0..1 floats)."""
+    return float(y.mean())
+
+
+def shadows(y, cutoff=0.05):
+    """Share of pixels in crushed shadows (below cutoff luma), which rises as a chain burns dark."""
+    return float((y < cutoff).mean())
+
+
+def clip_look(path, first, last, command=plain, most=8, fps=24):
+    """Texture, mean brightness, and crushed-shadow share of frames first..last at TEXTURE_WIDTH."""
     first, last = max(0, int(first)), max(int(first) + 1, int(last))
     seconds = (last - first) / float(fps)
     count = max(1, min(int(most), int(seconds * 2)))
@@ -154,15 +167,28 @@ def clip_texture(path, first, last, command=plain, most=8, fps=24):
                                   "-vf", "fps=%.5f,scale=%d:%d:flags=area,format=gray" % (count / seconds, width, height),
                                   "-frames:v", str(count), "-f", "rawvideo", "-pix_fmt", "gray", "-"]), capture_output=True, check=True).stdout
     frames = np.frombuffer(raw[:len(raw) - len(raw) % (width * height)], dtype=np.uint8).reshape(-1, height, width)
-    values = [texture(frame.astype(np.float32) / 255.0) for frame in frames]
-    return float(np.median(values)) if values else None
+    if not len(frames):
+        return None
+    floats = [frame.astype(np.float32) / 255.0 for frame in frames]
+    return {
+        "texture": float(np.median([texture(frame) for frame in floats])),
+        "luma": float(np.median([luma(frame) for frame in floats])),
+        "shadows": float(np.median([shadows(frame) for frame in floats])),
+    }
 
 
-def drifting(rows, limit=DRIFT):
-    """Which extensions have drifted from where their shot began. rows is [(id, root id or None, texture or None)].
+def clip_texture(path, first, last, command=plain, most=8, fps=24):
+    """The texture of frames first..last of a file, on a copy TEXTURE_WIDTH wide: the median of up to most samples."""
+    look = clip_look(path, first, last, command=command, most=most, fps=fps)
+    return None if look is None else look["texture"]
 
-    root is the id of the row the shot started from, None for a row that extends nothing. Returns
-    {id: {"root", "change", "drifted"}} for the rows that extend one: change is the texture against the root's, less one.
+
+def drifting(rows, limit=DRIFT, luma_limit=LUMA_DRIFT, burn_limit=BURN_DRIFT):
+    """Which extensions have drifted from where their shot began.
+
+    rows is [(id, root id or None, value)], where value is either a texture float or a clip_look() dict
+    {"texture", "luma", "shadows"} (or None). root is the id of the row the shot started from, None for a
+    row that extends nothing. Returns {id: {"root", "change", "drifted", ...}} for rows that extend one.
     """
     known = {key: value for key, _, value in rows}
     found = {}
@@ -172,8 +198,30 @@ def drifting(rows, limit=DRIFT):
         start = known.get(root)
         if not value or not start:
             continue
-        change = value / start - 1.0
-        found[key] = {"root": root, "change": round(change, 3), "drifted": abs(change) >= limit}
+        if isinstance(value, dict) and isinstance(start, dict):
+            tex, start_tex = value.get("texture"), start.get("texture")
+            if not tex or not start_tex:
+                continue
+            change = tex / start_tex - 1.0
+            entry = {"root": root, "change": round(change, 3)}
+            drifted = abs(change) >= limit
+            lum, start_lum = value.get("luma"), start.get("luma")
+            if lum is not None and start_lum is not None:
+                luma_change = (lum - start_lum) / max(float(start_lum), LUMA_FLOOR)
+                entry["luma_change"] = round(luma_change, 3)
+                if abs(luma_change) >= luma_limit:
+                    drifted = True
+            sh, start_sh = value.get("shadows"), start.get("shadows")
+            if sh is not None and start_sh is not None:
+                burn_change = float(sh) - float(start_sh)
+                entry["burn_change"] = round(burn_change, 3)
+                if burn_change >= burn_limit:
+                    drifted = True
+            entry["drifted"] = drifted
+            found[key] = entry
+        else:
+            change = value / start - 1.0
+            found[key] = {"root": root, "change": round(change, 3), "drifted": abs(change) >= limit}
     return found
 
 

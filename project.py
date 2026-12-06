@@ -19,6 +19,7 @@ try:
     from . import style_timeline
     from . import vosr2
     from . import motion_replace
+    from . import face_detail
     from . import patches as patching
     from .prompting import compose_prompt, compose_reference_prompt
 except ImportError:
@@ -29,6 +30,7 @@ except ImportError:
     import style_timeline
     import vosr2
     import motion_replace
+    import face_detail
     import patches as patching
     from prompting import compose_prompt, compose_reference_prompt
 
@@ -2417,6 +2419,7 @@ def render_graph(project, folder, clip, take, quality, seed, available=None, pat
         graph["6"] = load_node(link["a"], hold, link["mode"] != "extend_before")
         take_inputs.update({
             "video_mode": link["mode"], "hold_frames": hold, "audio_hold": "span",
+            "audio_feather": LINKED_AUDIO_FEATHER,
             "source_video": ["6", 0], "source_audio": ["6", 1], "source_hold": ["6", 2],
             # The held frames far from the join are partly redrawn, so a chain does not pile up small shifts.
             "context_noise": CONTEXT_NOISE,
@@ -2619,6 +2622,10 @@ CONTEXT_NOISE = 0.95
 # The share of the Realism Slider's strength an extension, bridge or merge runs (see render_graph): 0.6 at the
 # usual 1.2.
 LINKED_REALISM = 0.5
+# Audio ticks (40 Hz) of cosine feather at the generated edge of a linked hold: 3 ticks (75 ms, ~1.8 video frames)
+# keeps the join smooth and 12 ticks clear of the 9-frame handover cut, without overwriting the last ~0.2 s of
+# dialogue at the end of the source clip as the wider 8-tick feather did.
+LINKED_AUDIO_FEATHER = 3
 
 
 def add_refine(graph, size, tail, upscaler):
@@ -2910,13 +2917,14 @@ def scaled(side, scale):
 
 
 def export_command(project, paths, out_path, width=None, height=None, scale=1.0, quality="high", sound_paths=None,
-                   effect_paths=None, span=None):
+                   effect_paths=None, span=None, lossless=False):
     """ffmpeg arguments that join the timeline's rendered clips. Gaps become black and silence.
 
     paths maps a clip id to the file of its active take. Clips with no render
     are skipped. Speed and transitions live on the timeline and are applied here.
     sound_paths maps the id of an extra sound to its file; those are mixed under the cut,
     each from its place on the timeline and at its own gain, and stop where the cut ends.
+    lossless=True writes a Matroska intermediate for further processing.
     """
     clips = {c["id"]: c for c in project.get("clips", [])}
     items = sorted(
@@ -3085,10 +3093,13 @@ def export_command(project, paths, out_path, width=None, height=None, scale=1.0,
         chains.append("[%s]atrim=start_sample=%d:end_sample=%d,asetpts=PTS-STARTPTS[rangea]" % (
             audio, first * 48000 // FPS, last * 48000 // FPS))
         video, audio = "rangev", "rangea"
-    args += ["-filter_complex", ";".join(chains), "-map", "[%s]" % video, "-map", "[%s]" % audio,
-             "-c:v", "libx264", "-crf", str(EXPORT_QUALITY[quality]), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-             "-movflags", "+faststart", out_path]
-    return args
+    args += ["-filter_complex", ";".join(chains), "-map", "[%s]" % video, "-map", "[%s]" % audio]
+    if lossless:
+        args += ["-c:v", "ffv1", "-c:a", "pcm_s16le", "-f", "matroska"]
+    else:
+        args += ["-c:v", "libx264", "-crf", str(EXPORT_QUALITY[quality]), "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    return args + [out_path]
 
 
 RATING_FRAMES = 180 * FPS        # the longest stretch of the cut one rating looks at
@@ -4052,9 +4063,12 @@ def update_clip(project, clip_id, fields):
 
 def remove_clip(project, clip_id):
     """The clip and its places on the timeline go. Its render files stay, so older revisions still play."""
-    find_clip(project, clip_id)
-    project["clips"] = [c for c in project["clips"] if c["id"] != clip_id]
+    clip = find_clip(project, clip_id)
+    placed = [i for i in project.get("timeline", []) if i["clip"] == clip_id]
     project["timeline"] = [i for i in project.get("timeline", []) if i["clip"] != clip_id]
+    for item in placed:
+        restore_handover(project, item, clip=clip)
+    project["clips"] = [c for c in project["clips"] if c["id"] != clip_id]
     if project.get("notes"):
         project["notes"] = [n for n in project["notes"] if not (isinstance(n, dict) and n.get("clip") == clip_id)]
 
@@ -4188,15 +4202,69 @@ def update_item(project, item_id, fields, ripple=False):
     return item
 
 
+def restore_handover(project, item, clip=None):
+    """Give back the handover frames a linked clip took from its touching source(s) when removed.
+
+    Returns (restored_tail, restored_head) in timeline frames. Expects item to already be removed from timeline.
+    """
+    clip = clip or next((c for c in project.get("clips", []) if c["id"] == item["clip"]), None)
+    link = (clip or {}).get("link")
+    over = link_handover(link)
+    if not link or over <= 0:
+        return 0, 0
+    restored_tail, restored_head = 0, 0
+    timeline = project.get("timeline", [])
+    for key in ("a", "b"):
+        side = link.get(key)
+        if not side or (key == "b" and arrives_on_pin(link)):
+            continue
+        source = next((i for i in timeline if i["id"] == side["item"]), None)
+        if not source or source is item:
+            continue
+        source_clip = next((c for c in project.get("clips", []) if c["id"] == source["clip"]), None)
+        take = active_take(source_clip) if source_clip else None
+        if not take or take.get("file") != side.get("file"):
+            continue
+        tail = is_tail(link, key)
+        if tail and item_end(source) != item["start"]:
+            continue
+        if not tail and item_end(item) != source["start"]:
+            continue
+        which, frame = side_cut(link, key)
+        if source[which] != frame:
+            continue
+        target = int(side["last"] if tail else side["first"])
+        if not 0 <= target <= int(take.get("frames") or 0):
+            continue
+        delta = item_length(dict(source, **{which: target})) - item_length(source)
+        if delta <= 0 or (not tail and source["start"] < delta):
+            continue
+        span_start = item_end(source) if tail else source["start"] - delta
+        span_end = span_start + delta
+        if any(other is not source and other["start"] < span_end and item_end(other) > span_start for other in timeline):
+            continue
+        source[which] = target
+        if tail:
+            restored_tail += delta
+        else:
+            source["start"] -= delta
+            restored_head += delta
+    return restored_tail, restored_head
+
+
 def remove_item(project, item_id, ripple=False):
     item = find_item(project, item_id)
     end = item_end(item)
     shift = item_length(item) - ((item.get("transition") or {}).get("frames") or 0)
     project["timeline"] = [i for i in project["timeline"] if i is not item]
+    restored_tail, restored_head = restore_handover(project, item)
     if ripple:
-        for other in project["timeline"]:
-            if other["start"] >= end - ((other.get("transition") or {}).get("frames") or 0):
-                other["start"] -= shift
+        net_shift = shift - restored_tail - restored_head
+        if net_shift > 0:
+            threshold = end - restored_head
+            for other in project["timeline"]:
+                if other["start"] >= threshold - ((other.get("transition") or {}).get("frames") or 0):
+                    other["start"] -= net_shift
 
 
 def split_item(project, item_id, frame):
@@ -4322,16 +4390,15 @@ def refresh_link(project, clip):
             join_side(project, link, key, item)
 
 
-def join_side(project, link, key, item, snap=True):
+def join_side(project, link, key, item, snap=False):
     """Join one side of a link to its source where the source is cut now. Sets the side, and returns it.
 
-    The frames the linked clip will hold end at the source's cut, or start at it. Two things then move that cut:
+    The frames the linked clip will hold end at the source's cut, or start at it:
 
-    The grid. A take can hold another take's frames as the latents they were sampled in only when they start on a
-    multiple of 17 frames (see holds.py). A clip trimmed anywhere else would be held from its video, through the
-    decoder and the encoder again. So the end a clip is extended from moves back, and the start a clip is arrived
-    at or extended before moves forward, by 16 frames at most. Imported footage has no latents and is left alone,
-    and so is a clip too short to give the frames up, or a merge, which has to keep the scene's length.
+    The grid. An untrimmed H3 take (length 5 + 17k) already ends and starts on the 17-frame picture latent grid, so
+    it holds its saved latents as-is. Trimmed cuts keep their exact frame by default (snap=False) so extending never
+    silently crops up to 16 frames of dialogue or action off a trimmed clip; callers can pass snap=True to pull a
+    trimmed cut onto the grid explicitly.
 
     The handover. The source then stops a few frames inside the held frames, and the linked clip plays the rest of
     them itself (see HANDOVER). Both files show the same picture there, so nothing is seen twice.
@@ -4404,9 +4471,9 @@ def add_linked(project, item_id, mode, seconds=None, action="", arrive=None):
         link["arrive"] = "pin"
     elif mode == "bridge" and arrive != "hold":
         link.update({"arrive": "short", "end_hold": END_HOLD})
-    join_side(project, link, "a", item, snap=mode != "merge")
+    join_side(project, link, "a", item)
     if nxt:
-        join_side(project, link, "b", nxt, snap=mode != "merge")
+        join_side(project, link, "b", nxt)
     seconds = float(seconds if seconds is not None else BRIDGE_SECONDS if link.get("arrive") else 4.25)
     if not math.isfinite(seconds) or not 0.5 <= seconds <= 60:
         raise ValueError("seconds must be between 0.5 and 60")
@@ -5086,6 +5153,7 @@ UPSCALERS = {
     },
 }
 UPSCALE_QUALITY = "upscale"
+FACE_DETAIL_QUALITY = "face_detail"
 # A final made from the clip's active draft: the draft's own latents enlarged and redrawn at the refine size, so the
 # shot keeps the take that was chosen, and only the refine pass runs.
 FINISH_QUALITY = "finish"
@@ -5226,6 +5294,141 @@ def plan_upscale(project, folder, clip_id, available=None, detail=None, upscaler
     if clip.get("kind") == "footage" and source.get("source"):
         job["source"] = source["source"]
     return job, upscale_graph(folder, clip, take, source, name, files, detail)
+
+
+def face_detail_graph(project, folder, clip, take, source, seed, strength=face_detail.DEFAULT_STRENGTH,
+                      available=None, patches=None):
+    """Track small faces in source, refine a 512x512 crop with H3 ref2va, and composite back seamlessly."""
+    strength = face_detail.clean_strength(strength)
+    _, profile = render_profile(project, available, clip, "final")
+    models = project_models(project, available, clip, "final")
+    unet = models["unet"]
+    hyperflow = is_hyperflow(unet)
+    source_frames = int(source.get("frames") or 0)
+    legal_len = motion_replace.snap_grid_frames(max(5, source_frames))
+    file = "%s/%s" % (source["subfolder"], source["file"]) if source.get("subfolder") else source["file"]
+
+    members = cast_pictures(project, clip)
+    ref_assets = []
+    cast_desc = ""
+    if members:
+        first_member, first_pics = members[0]
+        ref_assets = list(first_pics[:3])
+        cast_desc = first_member.get("description") or ""
+    prompt_text = face_detail.refine_prompt(
+        style=project.get("style", ""),
+        cast_ref_count=len(ref_assets),
+        cast_description=cast_desc,
+    )
+
+    use_audio = bool(clip.get("kind") != "footage" and (clip.get("dialogue") or clip.get("track")))
+    take_inputs = {
+        "clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0],
+        "prompt": prompt_text, "width": face_detail.CROP_SIZE, "height": face_detail.CROP_SIZE,
+        "length": legal_len, "checkpoint": "ref2va", "anchor": "none", "mid_frames": "",
+        "video_mode": "v2v", "hold_frames": 39, "strength": "regenerate", "keep": 1.0,
+        "align": "video", "video_feather": 0,
+        "audio_hold": "full" if use_audio else "off",
+        "audio_align": "take", "audio_feather": 0, "ref_image_size": "match",
+        "source_video": ["280", 0],
+    }
+    if use_audio:
+        take_inputs["source_audio"] = ["30", 1]
+
+    loader = (
+        {"class_type": "H3HyperFlowLoader", "inputs": {"unet_name": unet, "weights_in": "auto"}}
+        if hyperflow else {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}}
+    )
+    graph = {
+        "1": loader,
+        "2": text_encoder_node(models["clip"], available, models.get("projection"), models.get("conditioner")),
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": models["vae"]}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": models["audio_vae"]}},
+        "5": {"class_type": "MiniMaxH3SigmaShift", "inputs": {
+            "model": ["1", 0], "shift_video": project.get("shift", 12.0), "shift_audio": 3.0}},
+        "30": {"class_type": "H3LoadClip", "inputs": {"file": file, "first": 0, "last": 0}},
+        "280": {"class_type": "H3ExtractFaceCrop", "inputs": {
+            "images": ["30", 0], "crop_size": face_detail.CROP_SIZE,
+            "pad_factor": face_detail.PAD_FACTOR, "min_side": face_detail.MIN_SIDE,
+            "score_thresh": face_detail.SCORE_THRESH}},
+        "10": {"class_type": "H3Take", "inputs": take_inputs},
+        "11": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": profile["sampler"]}},
+        "12": {"class_type": "ManualSigmas", "inputs": {"sigmas": face_detail.sigmas_for(strength)}},
+        "13": {"class_type": "BasicGuider", "inputs": {"model": ["5", 0], "conditioning": ["10", 0]}},
+        "14": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "15": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["14", 0], "guider": ["13", 0], "sampler": ["11", 0],
+            "sigmas": ["12", 0], "latent_image": ["10", 1]}},
+        "16": {"class_type": "VAEDecode", "inputs": {"samples": ["15", 0], "vae": ["3", 0]}},
+        "281": {"class_type": "H3CompositeFaceCrop", "inputs": {
+            "images": ["30", 0], "refined_crop": ["16", 0], "track_json": ["280", 1], "register_face": True}},
+        "18": {"class_type": "CreateVideo", "inputs": {"images": ["281", 0], "fps": float(FPS), "audio": ["30", 1]}},
+        "19": {"class_type": "SaveVideo", "inputs": {
+            "video": ["18", 0], "filename_prefix": "%s/%s/clips/%s_%s" % (ROOT, folder, clip["id"], take),
+            "format": "auto", "codec": "auto"}},
+    }
+    model = ["1", 0]
+    if profile.get("lora") and models.get("profile_lora"):
+        lora_name, lora_strength = models["profile_lora"], profile["lora"][1]
+        if profile.get("lora_node"):
+            graph["94"] = {"class_type": profile["lora_node"], "inputs": {
+                "model": model, "lora_name": lora_name, "strength_model": lora_strength}}
+        else:
+            graph["94"] = {"class_type": "H3Lora", "inputs": {
+                "model": model, "lora_name": lora_name, "strength": lora_strength}}
+        model = ["94", 0]
+    for n, (lora_file, lora_strength, start) in enumerate(project_loras(project, available, clip)):
+        node = str(LORA_NODE + n)
+        graph[node] = {"class_type": "H3Lora", "inputs": {"model": model, "lora_name": lora_file, "strength": lora_strength}}
+        if start < 1.0:
+            graph[node]["inputs"]["start_sigma"] = start
+        model = [node, 0]
+    for n, (row, known) in enumerate(project_patches(project, patches)):
+        node = str(PATCH_NODE + n)
+        graph[node] = {"class_type": known["node"], "inputs": dict(patching.values(row, known), **{known["model"]: model})}
+        model = [node, 0]
+    graph["5"]["inputs"]["model"] = model
+    for idx, asset in enumerate(ref_assets):
+        node = str(50 + idx)
+        graph[node] = still_node(asset)
+        take_inputs["ref_images.ref_image_%s" % idx] = [node, 0]
+    return graph
+
+
+def plan_face_detail(project, folder, clip_id, seed=None, available=None, strength=None, patches=None):
+    """The graph that tracks and refines small faces in a clip's active take, saving a new take."""
+    clip = find_clip(project, clip_id)
+    if any(j["clip"] == clip_id for j in project.get("pending", [])):
+        raise ValueError("%s is already rendering" % clip["name"])
+    source = active_take(clip)
+    if not source:
+        raise ValueError("%s has no render to fix faces on" % clip["name"])
+    if source.get("quality") == "draft" and clip.get("kind") != "footage":
+        raise ValueError("%s is a draft. Finish or render a final first, then fix faces" % clip["name"])
+    frames = int(source.get("frames") or 0)
+    if frames > face_detail.FACE_DETAIL_MOST:
+        raise ValueError("%s is %s frames. Fix faces handles up to %s frames at a time"
+                         % (clip["name"], frames, face_detail.FACE_DETAIL_MOST))
+    strength = face_detail.clean_strength(strength)
+    if seed in (None, ""):
+        seed = source.get("seed")
+    if seed in (None, ""):
+        seed = random.randrange(2 ** 31)
+    take = new_id("t")
+    graph = face_detail_graph(project, folder, clip, take, source, int(seed), strength, available, patches)
+    width, height = take_size(project, source)
+    unet = graph["1"]["inputs"]["unet_name"]
+    job = {
+        "clip": clip_id, "take": take, "quality": "final", "seed": int(seed),
+        "saved": copy.deepcopy(source.get("saved")),
+        "size": [width, height],
+        "face_fixed": source["id"], "face_strength": strength,
+        "models": dict(source.get("models") or {}, face_detail=unet, face_strength=strength),
+        "loads": unet,
+    }
+    if clip.get("kind") == "footage" and source.get("source"):
+        job["source"] = source["source"]
+    return job, graph
 
 
 def prompt_edit(clip, edit, available=None, detect_style=None):
@@ -5523,6 +5726,8 @@ def plan_render(project, folder, clip_id, quality, seed=None, available=None, de
         raise ValueError("choose draft or final for a prompt edit")
     if quality == UPSCALE_QUALITY:
         return plan_upscale(project, folder, clip_id, available, detail, upscaler)
+    if quality == FACE_DETAIL_QUALITY:
+        return plan_face_detail(project, folder, clip_id, seed=seed, available=available, strength=detail, patches=patches)
     clip = find_clip(project, clip_id)
     original = clip
     motion_audio = None
@@ -5672,7 +5877,8 @@ def finish_render(project, job_id, file, info):
     take = {"id": job["take"], "file": file["filename"], "subfolder": file.get("subfolder") or "",
             "poster": info["poster"], "frames": int(info["frames"]), "quality": job["quality"],
             "seed": job["seed"], "saved": job.get("saved")}
-    for key in ("models", "upscale", "size", "upscaled", "upscaler", "detail", "finished", "source", "final_ranges"):
+    for key in ("models", "upscale", "size", "upscaled", "upscaler", "detail", "finished", "source", "final_ranges",
+                "face_fixed", "face_strength"):
         if job.get(key):
             take[key] = job[key]
     if info.get("size") and job.get("splice"):
