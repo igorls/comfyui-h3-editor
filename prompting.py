@@ -46,11 +46,16 @@ def compose_prompt(style, action, camera="", speaker="", dialogue="", sound="", 
     return "\n\n".join(fields)
 
 
+def mention_pattern(name):
+    """Match @Name case-insensitively on clean boundaries (allows @Ana's and @Ana, avoids @Alex for @Al and emails)."""
+    return re.compile(r"(?<!\w)@" + re.escape(name) + r"(?![\w-])", flags=re.IGNORECASE)
+
+
 def tag_subjects(text, subjects):
     """Turn @Name into <Subject N>. Longest names first, so @Old Tom wins over @Old."""
     order = sorted(enumerate(subjects, 1), key=lambda pair: -len(pair[1]["name"]))
     for number, subject in order:
-        text = re.sub("@" + re.escape(subject["name"]), "<Subject %s>" % number, text, flags=re.IGNORECASE)
+        text = mention_pattern(subject["name"]).sub("<Subject %s>" % number, text)
     return text
 
 

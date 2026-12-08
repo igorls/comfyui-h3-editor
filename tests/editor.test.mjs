@@ -1279,3 +1279,22 @@ test("face_detail stages map cleanly and renderClip allows empty action on foota
   assert.equal(calls[0].body.quality, "face_detail");
   assert.equal(calls[0].body.detail, "balanced");
 });
+
+test("castIn and syncMentionedCast match @Name case-insensitively with clean boundaries", () => {
+  const cast = [
+    { id: "p1", name: "Tom", file: "tom.png" },
+    { id: "p2", name: "Tom Jr", file: "tomjr.png" },
+    { id: "p3", name: "Mira", refmod: { file: "mira" } },
+    { id: "p4", name: "Narrator", voice: { file: "v.wav" } },
+  ];
+  const c = vm.createContext({ state: { project: { cast } } });
+  functions(c, ["castIn", "syncMentionedCast"]);
+
+  assert.deepEqual([...c.castIn("@tom's jacket and @MIRA")], ["p1", "p3"]);
+  assert.deepEqual([...c.castIn("@Tom Jr waves")], ["p2"]);
+  assert.deepEqual([...c.castIn("@Tomas emails user@tom.com and @Narrator speaks")], []);
+
+  const clip = { id: "c1", cast: [] };
+  c.syncMentionedCast(clip, "@tom looks at @mira.");
+  assert.deepEqual([...clip.cast], ["p1", "p3"]);
+});

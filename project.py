@@ -21,7 +21,7 @@ try:
     from . import motion_replace
     from . import face_detail
     from . import patches as patching
-    from .prompting import compose_prompt, compose_reference_prompt
+    from .prompting import compose_prompt, compose_reference_prompt, mention_pattern
 except ImportError:
     import h3image
     import hybrid
@@ -32,7 +32,7 @@ except ImportError:
     import motion_replace
     import face_detail
     import patches as patching
-    from prompting import compose_prompt, compose_reference_prompt
+    from prompting import compose_prompt, compose_reference_prompt, mention_pattern
 
 FPS = 24
 JOINT = 51
@@ -1188,9 +1188,36 @@ def load_node(side, hold, tail):
     return {"class_type": "H3LoadClip", "inputs": {"file": file, "first": first, "last": last}}
 
 
+def mentioned_cast_ids(project, text):
+    """IDs of visual cast members (with a picture or RefMod) mentioned by @Name in text.
+
+    Matches longest names first and removes matched spans so @Old Tom never also matches @Old.
+    """
+    remaining = str(text or "")
+    if "@" not in remaining:
+        return []
+    found = set()
+    for member in sorted(project.get("cast", []), key=lambda m: -len(str(m.get("name") or ""))):
+        name = str(member.get("name") or "").strip()
+        if not name or not (member.get("file") or member.get("refmod")):
+            continue
+        pat = mention_pattern(name)
+        if pat.search(remaining):
+            found.add(member["id"])
+            remaining = pat.sub("", remaining)
+    return [m["id"] for m in project.get("cast", []) if m["id"] in found]
+
+
+def effective_cast_ids(project, clip):
+    """Cast IDs active on a clip: explicitly picked in clip['cast'] plus any visual cast @-mentioned in action."""
+    chosen = set(clip.get("cast") or [])
+    chosen.update(mentioned_cast_ids(project, clip.get("action", "")))
+    return chosen
+
+
 def clip_cast(project, clip):
     """The cast members pictured in a clip. A voice with no picture is never a subject."""
-    chosen = clip.get("cast") or []
+    chosen = effective_cast_ids(project, clip)
     return [c for c in project.get("cast", []) if c["id"] in chosen and c.get("file")]
 
 
@@ -1281,7 +1308,7 @@ def clip_refmods(project, clip, available=None):
     available holds refmod:<name> for every RefMod the pack offers, so a RefMod is left out when
     the pack or the file is missing. Unknown counts as installed, as for models.
     """
-    chosen = clip.get("cast") or []
+    chosen = effective_cast_ids(project, clip)
     rows = []
     for member in project.get("cast", []):
         mod = member.get("refmod")
@@ -1349,7 +1376,7 @@ def name_unpictured(text, members):
             seen.append(1)
             return "%s, %s," % (member["name"], who) if first and who else member["name"]
 
-        text = re.sub("@" + re.escape(member["name"]), swap, text, flags=re.IGNORECASE)
+        text = mention_pattern(member["name"]).sub(swap, text)
     return text
 
 
@@ -1386,7 +1413,7 @@ def speaker_text(project, clip):
             marked.append(True)
             return words + (" (S1)" if len(marked) == 1 else "")
 
-        text = re.sub("@" + re.escape(person["name"]), put, text, flags=re.IGNORECASE)
+        text = mention_pattern(person["name"]).sub(put, text)
     return text
 
 
@@ -1415,7 +1442,7 @@ def clip_prompt(project, clip):
     }
     shown = cast_pictures(project, clip)
     cast = [dict(member, picture_count=len(pictures)) for member, pictures in shown]
-    chosen = clip.get("cast") or []
+    chosen = effective_cast_ids(project, clip)
     action = name_unpictured(clip.get("action", ""), [m for m in project.get("cast", [])
                                                       if m["id"] in chosen and m.get("refmod") and not m.get("file")])
     voice = clip_voice(project, clip)

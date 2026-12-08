@@ -1146,9 +1146,11 @@ function castPicker(clip) {
   picks.className = "picks";
   const pictured = state.project.cast.filter((p) => p.file || p.refmod);
   for (const person of pictured) {
-    const on = (clip.cast || []).includes(person.id);
+    const mentioned = castIn(clip.action).includes(person.id);
+    const on = (clip.cast || []).includes(person.id) || mentioned;
     const pick = document.createElement("button");
     pick.className = "pick" + (on ? " on" : "");
+    pick.dataset.castPick = person.id;
     pick.setAttribute("aria-pressed", String(on));
     // A member that is only a RefMod uses its sidecar preview when present, or a compact RefMod mark.
     let image;
@@ -1163,8 +1165,13 @@ function castPicker(clip) {
     name.textContent = person.name;
     pick.append(image, name);
     pick.addEventListener("click", () => {
+      const isOn = (clip.cast || []).includes(person.id);
+      if (isOn && castIn(clip.action).includes(person.id)) {
+        toast("Remove @" + person.name + " from What happens to drop them from this clip.");
+        return;
+      }
       checkpoint();
-      clip.cast = on ? clip.cast.filter((id) => id !== person.id) : [...(clip.cast || []), person.id];
+      clip.cast = isOn ? clip.cast.filter((id) => id !== person.id) : [...(clip.cast || []), person.id];
       save();
       renderInspector();
     });
@@ -6453,7 +6460,10 @@ function drawInspector() {
     field("Camera", clip.camera, (v) => (clip.camera = v), { placeholder: "Slow push in" }),
     duration.wrap,
   );
-  const happens = field(clip.motion ? "Character / scene notes" : "What happens", clip.action, (v) => (clip.action = v), {
+  const happens = field(clip.motion ? "Character / scene notes" : "What happens", clip.action, (v) => {
+    clip.action = v;
+    if (!clip.motion) syncMentionedCast(clip, v);
+  }, {
     big: true,
     placeholder: clip.motion
       ? "Optional: brief hair, outfit or style note."
@@ -12637,11 +12647,41 @@ function neighbours(clip) {
   return at < 0 ? { before: null, after: null } : { before: other(placed[at - 1]), after: other(placed[at + 1]) };
 }
 
-// Cast members with a picture or a RefMod join a clip's cast when its text places them.
+// Mirrors mentioned_cast_ids in project.py: case-insensitive boundary-safe @Name lookup, longest names first.
 function castIn(text) {
-  return (state.project.cast || [])
-    .filter((person) => (person.file || person.refmod) && person.name && String(text).split("@" + person.name).slice(1).some((rest) => !/^[\w-]/.test(rest)))
-    .map((person) => person.id);
+  let remaining = String(text || "");
+  if (!remaining.includes("@")) return [];
+  const cast = state.project?.cast || [];
+  const found = new Set();
+  const ordered = [...cast].sort((a, b) => String(b.name || "").length - String(a.name || "").length);
+  for (const person of ordered) {
+    const name = String(person.name || "").trim();
+    if (!name || !(person.file || person.refmod)) continue;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pat = new RegExp("(?<!\\w)@" + escaped + "(?![\\w-])", "gi");
+    if (pat.test(remaining)) {
+      found.add(person.id);
+      remaining = remaining.replace(pat, "");
+    }
+  }
+  return cast.filter((p) => found.has(p.id)).map((p) => p.id);
+}
+
+// Auto-link any visual cast @-mentioned while typing or pasting in What happens, lighting up their pill in place.
+function syncMentionedCast(clip, text) {
+  const added = castIn(text).filter((id) => !(clip.cast || []).includes(id));
+  if (!added.length) return added;
+  clip.cast = [...(clip.cast || []), ...added];
+  if (typeof document !== "undefined") {
+    for (const id of added) {
+      const btn = document.querySelector?.('#inspector [data-cast-pick="' + CSS.escape(id) + '"]');
+      if (btn) {
+        btn.classList.add("on");
+        btn.setAttribute("aria-pressed", "true");
+      }
+    }
+  }
+  return added;
 }
 
 function openRewrite(clip) {

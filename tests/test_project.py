@@ -1482,6 +1482,30 @@ class CastTest(unittest.TestCase):
         self.assertNotIn("51", graph)
         self.assertIn("subject_definitions:", graph["10"]["inputs"]["prompt"])
 
+    def test_at_mention_in_action_auto_links_cast_even_when_clip_cast_is_empty(self):
+        project = self.project()
+        # Case-insensitive @tom and possessive @Tom's auto-attach Tom and switch to ref2va.
+        graph = render_graph(project, "x", clip(cast=[], action="@tom adjusts @Tom's coat."), "t1", "draft", 3)
+        self.assertEqual(graph["10"]["inputs"]["checkpoint"], "ref2va")
+        self.assertEqual(graph["50"]["inputs"]["file"], "p/assets/a.png")
+        self.assertEqual(graph["10"]["inputs"]["ref_images.ref_image_0"], ["50", 0])
+        self.assertIn("<Subject 1> adjusts <Subject 1>'s coat.", graph["10"]["inputs"]["prompt"])
+        # Partial words (@Tomas) and emails (user@tom.com) must NOT trigger Tom.
+        plain = render_graph(project, "x", clip(cast=[], action="@Tomas emails user@tom.com."), "t1", "draft", 3)
+        self.assertEqual(plain["10"]["inputs"]["checkpoint"], "fl2va")
+        self.assertNotIn("50", plain)
+        # Longest name wins without also pulling in a shorter prefix cast member.
+        project["cast"].append({"id": "c", "name": "Tom Jr", "description": "younger boy", "file": "c.png", "subfolder": "p/assets"})
+        longer = render_graph(project, "x", clip(cast=[], action="@Tom Jr waves."), "t1", "draft", 3)
+        self.assertEqual(longer["50"]["inputs"]["file"], "p/assets/c.png")
+        self.assertNotIn("51", longer)
+        self.assertIn("<Subject 1> waves.", longer["10"]["inputs"]["prompt"])
+        # RefMod-only member @-mentioned without clip.cast still wires its RefMod loader.
+        ref_only = add_cast(project, {"name": "Mira", "description": "a tall woman.", "refmod": {"file": "mira"}})
+        mod_graph = render_graph(project, "x", clip(cast=[], action="@mira smiles."), "t1", "draft", 3)
+        self.assertEqual(mod_graph["72"]["inputs"]["mod_1"], "mira")
+        self.assertIn("Mira, a tall woman, smiles.", mod_graph["10"]["inputs"]["prompt"])
+
     def test_no_references_keeps_the_three_field_prompt(self):
         graph = render_graph(self.project(), "x", clip(), "t1", "draft", 3)
         self.assertTrue(graph["10"]["inputs"]["prompt"].startswith("integrated_multimodal_description:"))
