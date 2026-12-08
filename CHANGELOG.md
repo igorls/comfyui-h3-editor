@@ -5,6 +5,10 @@ What changed in each release of H3 Editor, newest first. Versions follow
 version can change how projects or the API behave, and the entry says so.
 Each release is a tag on GitHub, `v` followed by the version.
 
+## 0.19.1, 2026-12-08
+
+- **Typing or pasting `@Name` automatically links Cast references.** Previously, manually typing or pasting `@Name` in **What happens** (or using different casing like `@elena`) without picking from the `@` autocomplete menu or manually clicking the Cast pill left the character unlinked, causing the shot to render text-only (`fl2va`) with a literal `@Name`. H3 Editor now auto-links visual Cast members (pictures or RefMods) mentioned with `@Name` in **What happens** case-insensitively with word-boundary safety (longest name first, so `@Al` never matches `@Alex` or an email address, and `@Tom Jr` won't also pull in `@Tom`), while keeping off-screen narrators in **Who speaks** unpictured. In the editor, matching Cast pills light up live as you type or paste `@Name`.
+
 ## 0.19.0, 2026-12-06
 
 - **Fix faces post-pass for small faces in wide shots.** Select any **Final** or imported **Footage** take and click **Fix faces** (beneath **Upscale 2x** in the inspector) with **Light**, **Balanced** (default), or **Strong** strength. H3 Editor tracks the face at full resolution with OpenCV's YuNet detector (auto-downloaded once, 232 KB MIT), extracts a zero-lag sub-pixel `512 × 512` head-and-shoulders crop, refines it with H3 `ref2va` anchored to the clip's Cast portrait (preserving dialogue lip-sync on speaking shots), and composites it back with per-frame face registration lock, border-ring Lab colour matching, cosine elliptical feathering, and occlusion fade. For agents: `quality: "face_detail"` with `detail: "light" | "balanced" | "strong"`; new nodes `H3ExtractFaceCrop` and `H3CompositeFaceCrop`.
