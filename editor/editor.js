@@ -7737,14 +7737,20 @@ function motionSection(clip) {
       ? (Number(m.strength) > 0 ? "New scene + Pose lock" : "New scene")
       : m.mode === "choreography" ? "Pose choreography" : "Replace character",
   ];
-  if (m.preset === "realism_fast") tags.push("Natural Skin · Fast (1088p)");
+  const current = activeTake(clip);
+  const pending = jobFor(clip.id);
+  const isDraftMode = (pending && (pending.quality === "draft" || pending.quality === "final"))
+    ? pending.quality === "draft"
+    : (m.quality === "draft" || (!m.quality && current?.quality === "draft"));
+  if (isDraftMode) tags.push("Draft (quick preview)");
+  else if (m.preset === "realism_fast") tags.push("Natural Skin · Fast (1088p)");
   else if (m.preset === "realism") tags.push("Natural Skin · Max (1088p)");
   else if (m.preset === "fast_sharp") tags.push("Fast Sharp · 2×");
   if (m.mode !== "choreography") tags.push(m.style === "photoreal" ? "Photoreal" : m.style === "preserve" ? "Keep style" : "Auto style");
-  const winForPreset = motionWindowSummary(frames, m.preset);
+  const winForPreset = motionWindowSummary(frames, isDraftMode ? "standard" : m.preset);
   if (winForPreset.windows > 1) tags.push(winForPreset.label);
   if (m.mode === "replace" && m.plate !== false) tags.push("Zero-halo plate");
-  if (m.preset !== "fast_sharp" && (m.sharp || state.project.sizes?.final === "sharp")) tags.push("Sharp 2x");
+  if (!isDraftMode && m.preset !== "fast_sharp" && (m.sharp || state.project.sizes?.final === "sharp")) tags.push("Sharp 2x");
   for (const label of tags) {
     const badge = document.createElement("span");
     badge.className = "motion-badge";
@@ -7755,7 +7761,7 @@ function motionSection(clip) {
 
   const actions = document.createElement("div");
   actions.className = "motion-summary-actions";
-  const busy = Boolean(jobFor(clip.id));
+  const busy = Boolean(pending);
   const editBtn = document.createElement("button");
   editBtn.type = "button";
   editBtn.className = "quiet";
@@ -7769,7 +7775,6 @@ function motionSection(clip) {
   pipeBtn.textContent = "Inspect pipeline";
   pipeBtn.addEventListener("click", () => showTab("motion"));
   actions.append(pipeBtn);
-  const current = activeTake(clip);
   if (current && current.quality === "draft" && !busy) {
     const finalBtn = document.createElement("button");
     finalBtn.type = "button";
@@ -11161,6 +11166,30 @@ function motionUnavailable(clip) {
   return "";
 }
 
+function motionDialogQuality(existing, editing, activeQuality) {
+  if (existing?.quality === "draft") return "draft";
+  if (!existing?.quality && editing && activeQuality === "draft") return "draft";
+  if (existing?.preset && existing.preset !== "standard") return existing.preset;
+  if (existing?.sharp) return "sharp";
+  if (editing) return activeQuality === "final" ? "final" : "draft";
+  return "realism_fast";
+}
+
+function buildMotionQualityPayload(qualityChoice, prevMotion = null) {
+  const renderQuality = qualityChoice === "draft" ? "draft" : "final";
+  const preset = (qualityChoice === "realism_fast" || qualityChoice === "realism" || qualityChoice === "fast_sharp")
+    ? qualityChoice
+    : qualityChoice === "draft"
+      ? (prevMotion?.preset || "realism_fast")
+      : "standard";
+  const sharp = qualityChoice === "sharp" || qualityChoice === "fast_sharp"
+    || (qualityChoice === "draft" && Boolean(prevMotion?.sharp));
+  const fields = { preset };
+  if (qualityChoice === "draft") fields.quality = "draft";
+  if (sharp) fields.sharp = true;
+  return { renderQuality, fields };
+}
+
 function motionWindowSummary(frames, preset = "standard") {
   const total = Math.max(0, Math.round(Number(frames) || 0));
   const realismRefine = preset === "realism_fast" || preset === "realism";
@@ -11696,13 +11725,7 @@ async function openMotionTransfer(clip, item = null) {
   $("motionDialogSubmit").textContent = editing ? "Save & render" : "Create & render";
   $("motionMode").value = defaultMode;
   $("motionStyle").value = existing?.style || "auto";
-  const defaultQuality = existing?.preset && existing.preset !== "standard"
-    ? existing.preset
-    : existing?.sharp
-      ? "sharp"
-      : editing
-        ? (activeTake(clip)?.quality === "final" ? "final" : "draft")
-        : "realism_fast";
+  const defaultQuality = motionDialogQuality(existing, editing, activeTake(clip)?.quality);
   $("motionQuality").value = defaultQuality;
   const placementField = $("motionPlacementField");
   if (placementField) {
@@ -11920,16 +11943,12 @@ $("motionDialogForm").addEventListener("submit", async (event) => {
     const mode = $("motionMode").value;
     const style = $("motionStyle").value;
     const qualityChoice = $("motionQuality").value;
-    const renderQuality = qualityChoice === "draft" ? "draft" : "final";
-    const presetChoice = (qualityChoice === "realism_fast" || qualityChoice === "realism" || qualityChoice === "fast_sharp")
-      ? qualityChoice
-      : qualityChoice === "draft"
-        ? "realism_fast"
-        : "standard";
+    const prevMotion = target.editClip ? clipOf(target.editClip)?.motion : null;
+    const { renderQuality, fields: qualityFields } = buildMotionQualityPayload(qualityChoice, prevMotion);
     const notes = $("motionNotes").value.trim();
     const motionPayload = {
       mode,
-      preset: presetChoice,
+      ...qualityFields,
       style,
       strength: Number($("motionStrength").value),
       isolate: $("motionIsolate").checked,
@@ -11938,7 +11957,6 @@ $("motionDialogForm").addEventListener("submit", async (event) => {
     if (mode === "replace" && motionSwapTouched) {
       motionPayload.swap_lora = Number($("motionSwapLora").value);
     }
-    if (qualityChoice === "sharp" || qualityChoice === "fast_sharp") motionPayload.sharp = true;
     if (chosenCastId) motionPayload.cast = chosenCastId;
     motionPayload.character = character;
 
@@ -11974,7 +11992,7 @@ $("motionDialogForm").addEventListener("submit", async (event) => {
     const fresh = await api("/project/" + target.folder);
     if (target.folder !== state.folder) return;
     adopt(fresh);
-    const created = reply.results?.[0];
+    motionTabState.report = null;
     const focusClip = target.editClip || created?.clip;
     const focusItem = target.editClip
       ? (state.project.timeline.find((i) => i.clip === target.editClip)?.id || null)
@@ -14144,7 +14162,7 @@ async function renderClip(clip, quality, detail, upscaler, edit, seed, part) {
     if (folder !== state.folder) return;
     state.jobs.set(result.job.id, { ...result.job, step: 0, max: 0, progress: 0 });
     if (!unsaved()) adopt(result.project);
-    updateQueue(true);
+    if (clip.motion && typeof motionTabState !== "undefined") motionTabState.report = null;
     renderAll();
     if (result.job?.finish_fallback) toast(result.job.finish_fallback);
     else if (result.job?.part) toast("Finishing " + timecode(result.job.part.in) + " – " + timecode(result.job.part.out - 1) + " from draft latents.");

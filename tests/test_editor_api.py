@@ -421,6 +421,29 @@ class MotionAudioAndPromptEditTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Source plate off", r_by_id["plate"]["detail"])
             self.assertIn("90", r_by_id["sampling"]["nodes"])
 
+            # Verify Draft quality with preset="realism_fast" reports Draft (quick preview) & 124f single-pass window
+            m_draft, _ = store.add_motion_clip(
+                project, src_clip["id"], first=0, last=120,
+                motion={"character": char_obj, "mode": "rescene", "preset": "realism_fast", "quality": "draft", "style": "photoreal"},
+            )
+            rep_draft = self.api._motion_pipeline_report(project, folder, m_draft["id"], available=avail | {"h3-image-sampler"})
+            self.assertEqual(rep_draft["clip"]["quality"], "draft")
+            self.assertEqual(rep_draft["clip"]["preset"], "realism_fast")
+            d_by_id = {s["id"]: s for s in rep_draft["clip"]["stages"]}
+            self.assertEqual(d_by_id["sampling"]["title"], "Diffusion (Draft)")
+            self.assertIn("Draft (quick preview)", d_by_id["sampling"]["badge"])
+            self.assertIn("Mode: Draft (quick preview)", d_by_id["sampling"]["detail"])
+            self.assertNotIn("double latent carry", d_by_id["sampling"]["detail"])
+            self.assertEqual(len(d_by_id["sampling"]["windows"]), 1)  # 120f <= 124f -> single draft window
+
+            # Pending final job overrides saved draft quality in pipeline report
+            project.setdefault("pending", []).append({"id": "job-final", "clip": m_draft["id"], "quality": "final"})
+            rep_pending = self.api._motion_pipeline_report(project, folder, m_draft["id"], available=avail | {"h3-image-sampler"})
+            self.assertEqual(rep_pending["clip"]["quality"], "final")
+            p_by_id = {s["id"]: s for s in rep_pending["clip"]["stages"]}
+            self.assertEqual(len(p_by_id["sampling"]["windows"]), 2)
+            self.assertIn("Natural Skin", p_by_id["sampling"]["badge"])
+
 
 class RefModApiRoutesTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

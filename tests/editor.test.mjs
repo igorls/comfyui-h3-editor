@@ -588,7 +588,8 @@ test("motion transfer helpers cover SAVED_FIELDS, plannedFrames, window counts, 
   vm.runInContext(source.match(/^const SAVED_FIELDS.*$/m)[0], c);
   functions(c, [
     "stageForNode", "isSteppedNode", "plannedFrames", "clipSeconds",
-    "restoreTakeFields", "motionUnavailable", "motionWindowSummary",
+    "restoreTakeFields", "motionUnavailable", "motionDialogQuality",
+    "buildMotionQualityPayload", "motionWindowSummary",
     "motionRequiredGroups", "motionRangeBounds",
   ]);
 
@@ -648,6 +649,38 @@ test("motion transfer helpers cover SAVED_FIELDS, plannedFrames, window counts, 
   assert.equal(c.isSteppedNode("326"), true);
   assert.equal(c.isSteppedNode("346"), true);
   assert.equal(c.isSteppedNode("328"), false);
+
+  // motionDialogQuality + buildMotionQualityPayload keep Draft (quick preview) sticky across re-opens
+  assert.equal(c.motionDialogQuality(null, false, null), "realism_fast");
+  assert.equal(c.motionDialogQuality({ preset: "realism_fast", quality: "draft" }, true, null), "draft");
+  assert.equal(c.motionDialogQuality({ preset: "realism_fast", quality: "draft" }, true, "final"), "draft");
+  assert.equal(c.motionDialogQuality({ preset: "realism_fast" }, true, "draft"), "draft"); // legacy draft clip
+  assert.equal(c.motionDialogQuality({ preset: "realism_fast" }, true, "final"), "realism_fast");
+  assert.equal(c.motionDialogQuality({ preset: "realism" }, true, "final"), "realism");
+  assert.equal(c.motionDialogQuality({ preset: "fast_sharp", sharp: true }, true, "final"), "fast_sharp");
+  assert.equal(c.motionDialogQuality({ sharp: true }, true, "final"), "sharp");
+  assert.equal(c.motionDialogQuality({}, true, "final"), "final");
+
+  assert.equal(
+    JSON.stringify(c.buildMotionQualityPayload("draft", null)),
+    JSON.stringify({ renderQuality: "draft", fields: { preset: "realism_fast", quality: "draft" } }),
+  );
+  assert.equal(
+    JSON.stringify(c.buildMotionQualityPayload("draft", { preset: "realism" })),
+    JSON.stringify({ renderQuality: "draft", fields: { preset: "realism", quality: "draft" } }),
+  );
+  assert.equal(
+    JSON.stringify(c.buildMotionQualityPayload("draft", { preset: "fast_sharp", sharp: true })),
+    JSON.stringify({ renderQuality: "draft", fields: { preset: "fast_sharp", quality: "draft", sharp: true } }),
+  );
+  assert.equal(
+    JSON.stringify(c.buildMotionQualityPayload("realism_fast", { preset: "realism_fast", quality: "draft" })),
+    JSON.stringify({ renderQuality: "final", fields: { preset: "realism_fast" } }),
+  );
+  assert.equal(
+    JSON.stringify(c.buildMotionQualityPayload("sharp", { preset: "realism_fast", quality: "draft" })),
+    JSON.stringify({ renderQuality: "final", fields: { preset: "standard", sharp: true } }),
+  );
 });
 
 test("motion clips with empty action pass both single renderClip and batch renderTimelineClips guards", async () => {

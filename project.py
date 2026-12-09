@@ -3857,6 +3857,9 @@ def clean_motion_field(value):
     preset = value.get("preset") or "standard"
     if preset not in MOTION_PRESETS:
         raise ValueError("motion preset must be one of %s" % (", ".join(MOTION_PRESETS),))
+    quality = value.get("quality")
+    if quality is not None and quality not in ("draft", "final"):
+        raise ValueError("motion quality must be draft or final")
     style = value.get("style") or "auto"
     if style not in MOTION_STYLES:
         raise ValueError("character style must be one of %s" % (", ".join(MOTION_STYLES),))
@@ -3886,6 +3889,8 @@ def clean_motion_field(value):
     }
     if preset != "standard":
         cleaned["preset"] = preset
+    if quality == "draft":
+        cleaned["quality"] = "draft"
     if value.get("cast"):
         cleaned["cast"] = str(value["cast"])
     if value.get("swap_lora") is not None:

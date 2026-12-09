@@ -3190,12 +3190,19 @@ def check_motion_cache(source_info, character, motion):
 async def start_render(data, folder, clip_id, quality, seed=None, client_id=None, detail=None, upscaler=None,
                        patches=None, edit=None, part=None):
     """Queue one render. patches is the installed patch nodes, for a batch that has read them already."""
-    job, graph = store.plan_render(data, folder, clip_id, quality or "draft", seed, available_models(), detail, upscaler,
+    eff_quality = quality or "draft"
+    job, graph = store.plan_render(data, folder, clip_id, eff_quality, seed, available_models(), detail, upscaler,
                                    installed_patches() if patches is None else patches, edit, part=part,
                                    has_latents=take_has_latents, detect_style=detect_motion_style,
                                    check_cache=check_motion_cache)
     job["id"] = await queue_prompt(graph, client_id)
     store.add_pending(data, job)
+    clip = next((c for c in data.get("clips") or [] if c.get("id") == clip_id), None)
+    if clip and isinstance(clip.get("motion"), dict) and eff_quality in ("draft", "final"):
+        if eff_quality == "draft":
+            clip["motion"]["quality"] = "draft"
+        else:
+            clip["motion"].pop("quality", None)
     return job
 
 
@@ -4227,7 +4234,16 @@ def _motion_pipeline_report(data, folder, clip_id=None, available=None):
             in_f, out_f = int(src.get("in") or 0), int(src.get("out") or 0)
             exact_f = max(1, out_f - in_f)
             src_total = max(out_f, int(src.get("frames") or out_f))
-            if preset in ("realism_fast", "realism"):
+            active_t = store.active_take(target)
+            pending_job = next((j for j in (data.get("pending") or []) if j.get("clip") == target["id"]), None)
+            effective_quality = (
+                pending_job.get("quality")
+                if pending_job and pending_job.get("quality") in ("draft", "final")
+                else m.get("quality")
+                or (active_t.get("quality") if active_t and active_t.get("quality") in ("draft", "final") else "final")
+            )
+            is_draft = effective_quality == "draft"
+            if not is_draft and preset in ("realism_fast", "realism"):
                 windows = store.motion_replace.plan_relay_windows(
                     exact_f,
                     single_max=store.motion_replace.REALISM_WINDOW_FRAMES,
@@ -4269,8 +4285,7 @@ def _motion_pipeline_report(data, folder, clip_id=None, available=None):
 
             isolate_on = bool(m.get("isolate", mode != "rescene"))
             plate_on = mode == "replace" and bool(m.get("plate", True))
-            sharp_on = bool(preset == "fast_sharp" or (preset not in ("realism_fast", "realism") and (m.get("sharp") or store.size_name(data, "final") == store.SHARP)))
-            active_t = store.active_take(target)
+            sharp_on = False if is_draft else bool(preset == "fast_sharp" or (preset not in ("realism_fast", "realism") and (m.get("sharp") or store.size_name(data, "final") == store.SHARP)))
 
             preset_label = {
                 "realism_fast": "Natural Skin · Fast (1088p)",
@@ -4333,15 +4348,17 @@ def _motion_pipeline_report(data, folder, clip_id=None, available=None):
                     "cache": {"kind": "pose", "file": src_rel} if p_sum else None,
                 },
                 {
-                    "id": "sampling", "title": "Diffusion & Refine", "component": "H3Take" + (" + H3ImageSampler" if preset != "standard" else "") + (" + H3SwapGuard" if mode == "replace" else ""),
+                    "id": "sampling", "title": "Diffusion (Draft)" if is_draft else "Diffusion & Refine", "component": "H3Take" + (" + H3ImageSampler" if preset != "standard" else "") + (" + H3SwapGuard" if mode == "replace" else ""),
                     "nodes": ["10", "15", "248", "16", "80", "82", "83", "86", "90", "91"],
                     "status": "ready",
-                    "badge": f"{len(windows)} window{'s' if len(windows) != 1 else ''} · {preset_label}",
-                    "detail": (f"Preset: {preset_label} · Draft floor {draft_w}×{draft_h}, {draft_steps} steps · "
+                    "badge": f"{len(windows)} window{'s' if len(windows) != 1 else ''} · " + ("Draft (quick preview)" if is_draft else preset_label),
+                    "detail": ((f"Mode: Draft (quick preview) · {draft_w}×{draft_h}, {draft_steps} steps · Final target: {preset_label} · "
+                                if is_draft else
+                                f"Preset: {preset_label} · Draft floor {draft_w}×{draft_h}, {draft_steps} steps · ")
                                + ("Swap Guard auto-retry on Window 0" if mode == "replace"
                                   else ("Unmasked RGB + Fun ControlNet 2.0" if pose_strength > 0 else "Unmasked RGB pure motion") if mode == "rescene"
                                   else "Pose ControlNet choreography")
-                               + (f" · {len(windows)} relay windows (22f double latent carry)" if (len(windows) > 1 and preset in ("realism_fast", "realism"))
+                               + (f" · {len(windows)} relay windows (22f double latent carry)" if (len(windows) > 1 and not is_draft and preset in ("realism_fast", "realism"))
                                   else f" · {len(windows)} relay windows (22f overlap)" if len(windows) > 1 else "")),
                     "windows": [
                         {"index": idx + 1, "start": in_f + w["start"], "end": min(out_f, in_f + w["start"] + w["length"]),
@@ -4350,7 +4367,7 @@ def _motion_pipeline_report(data, folder, clip_id=None, available=None):
                     ],
                 },
                 {
-                    "id": "plate", "title": "Plate composite & output", "component": ("H3CompositeSourcePlate" if plate_on else "Direct 1088p output") + (" + RelayVSR 2x" if sharp_on else ""),
+                    "id": "plate", "title": "Plate composite & output", "component": ("H3CompositeSourcePlate" if plate_on else ("Direct Draft output" if is_draft else "Direct 1088p output")) + (" + RelayVSR 2x" if sharp_on else ""),
                     "nodes": ["250", "33", "34", "35", "36", "18", "19"],
                     "status": "cached" if active_t else ("ready" if (not sharp_on or relay_ok) else "missing"),
                     "badge": (f"{active_t['quality'].title()} · {active_t['frames']}f" if active_t else ("Fast Sharp ready" if preset == "fast_sharp" else "Sharp 2x ready" if sharp_on else "Pending render")),
@@ -4363,7 +4380,7 @@ def _motion_pipeline_report(data, folder, clip_id=None, available=None):
             ]
             clip_report = {
                 "id": target["id"], "kind": "motion", "name": target.get("name") or "Motion",
-                "mode": mode, "preset": preset, "style": style_cfg, "resolved_style": resolved_style,
+                "mode": mode, "preset": preset, "quality": effective_quality, "style": style_cfg, "resolved_style": resolved_style,
                 "swap_lora": swap_eff, "exact_frames": exact_f, "grid_frames": needed_f,
                 "stages": stages,
             }

@@ -2303,6 +2303,18 @@ class MotionTransferIntegrationTest(unittest.TestCase):
         long_job, g_long = plan_render(project, "dance", mc["id"], "final", seed=7, available=minimal_files)
         self.assertEqual(long_job["size"], [1088, 1920])
         self.assertEqual(g_long["10"]["inputs"]["length"], 107)
+
+        # motion.quality persists "draft" alongside a realism preset, omits "final", and rejects unknown values
+        update_clip(project, mc["id"], {"motion": {**mc["motion"], "quality": "draft"}})
+        self.assertEqual(mc["motion"]["quality"], "draft")
+        self.assertEqual(mc["motion"]["preset"], "realism_fast")
+        draft_job, g_draft = plan_render(project, "dance", mc["id"], "draft", seed=7, available=minimal_files)
+        self.assertEqual(draft_job["quality"], "draft")
+        self.assertEqual(g_draft["10"]["inputs"]["length"], 124)  # Draft uses 124f windows, not 107f 1088p refine
+        update_clip(project, mc["id"], {"motion": {**mc["motion"], "quality": "final"}})
+        self.assertNotIn("quality", mc["motion"])
+        with self.assertRaises(ValueError):
+            update_clip(project, mc["id"], {"motion": {**mc["motion"], "quality": "bogus"}})
         # Window 0 Pass-2 ("80".."91") + Windows 1..3 Pass-1 (340/380/420) & Pass-2 (360/400/440)
         for base in (340, 380, 420):
             self.assertEqual(g_long[str(base + 3)]["inputs"]["hold_frames"], 22)
