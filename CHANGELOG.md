@@ -5,6 +5,10 @@ What changed in each release of H3 Editor, newest first. Versions follow
 version can change how projects or the API behave, and the entry says so.
 Each release is a tag on GitHub, `v` followed by the version.
 
+## 0.19.2, 2026-12-09
+
+- **Motion Transfer keeps Draft (quick preview) sticky across the dialog, Inspector, and Motion pipeline tab.** Previously, selecting **Draft (quick preview)** and clicking **Save & render** queued a draft render but saved `preset: "realism_fast"` without recording draft mode — causing **Edit settings** to jump back to **Natural Skin · Fast (1088p)** on reopen, the Inspector card to show the 1088p badge, and the Motion pipeline tab to show stale or 1088p double-latent-carry details. Motion clips now persist `quality: "draft"` (while preserving your chosen final preset for when you later click **Re-render final**), display **Draft (quick preview)** with accurate 124f single-pass windows across all views, and refresh the Motion tab immediately on save.
+
 ## 0.19.1, 2026-12-08
 
 - **Typing or pasting `@Name` automatically links Cast references.** Previously, manually typing or pasting `@Name` in **What happens** (or using different casing like `@elena`) without picking from the `@` autocomplete menu or manually clicking the Cast pill left the character unlinked, causing the shot to render text-only (`fl2va`) with a literal `@Name`. H3 Editor now auto-links visual Cast members (pictures or RefMods) mentioned with `@Name` in **What happens** case-insensitively with word-boundary safety (longest name first, so `@Al` never matches `@Alex` or an email address, and `@Tom Jr` won't also pull in `@Tom`), while keeping off-screen narrators in **Who speaks** unpictured. In the editor, matching Cast pills light up live as you type or paste `@Name`.
