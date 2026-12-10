@@ -14,14 +14,31 @@ Write shots, render picture and synchronized sound on your own GPU, and cut them
 
 ## What it does
 
-- **Shots and timeline.** Describe what happens and what is said; H3 Editor builds the ComfyUI graph, streams live video and audio preview while sampling, and gives you a full timeline to trim, split, speed-ramp, compare takes side by side, crop/reframe, and export MP4 or **Transparent WebM**.
-- **Consistent cast and voices.** Add up to 8 reference pictures, a voice, or a **RefMod** per character or location. Type or paste `@Name` (or pick from `@` autocomplete) to link visual cast automatically, reuse members across projects via the **Cast catalog**, or add voice-only narrators.
-- **Seamless joins and anchors.** **Extend forward / back**, **Bridge**, and **Merge** carry real frames and sound across cuts — preserving exact trimmed cuts and protecting tail dialogue. Pin first/last frames, add mid-frame guides, or generate picture synced to a recorded voice track.
-- **Fast drafts, 1088p finals, and polish.** Iterate quickly in Draft, then **Finish draft** (or **Finish all drafts**) up to 1088p/1920px with the Realism Slider LoRA. Refine small faces in wide shots with **Fix faces**, edit spans with **Edit with prompt**, or upscale 2× with RelayVSR or VOSR2.
-- **Motion transfer.** Swap a performer inside the original scene (**Replace**), place their performance in a new world (**New scene**), or drive choreography from poses (**Pose choreography**) across up to 30 seconds with automatic relay windows, **Natural Skin (1088p)** presets, and exact source audio. ([Guide](docs/motion-transfer.md))
-- **Game sprites.** Dedicated **Sprites** workspace for 4- and 8-direction cycles, **Close loop**, **Single-frame pose fixer (`F`)**, BiRefNet cutouts, P-H3-Image 4+ MP props and turnaround plates, and Animwright atlas export. ([Guide](docs/sprites.md))
-- **Flexible models and AI writer.** Built-in profiles for HyperFlow H3 Flash, MiniMax H3, Turbo, LightX2V, pi-H3, Singularity, DaSiWa, 10Eros Max, PRISM, Sulphur 3, TriPRISM, **Hybrid block swap**, custom checkpoints, LoRAs, model patches, and a vision-capable AI shot writer. ([Models](docs/models.md))
-- **Sound mixing, QA checks, and agents.** Mix music and narration on dedicated lanes with volume curves and spectrograms, catch jump cuts or drift with automatic **Checks**, pin frame **Notes**, or drive the whole editor through its HTTP API and agent skill. ([Agent skill](skills/h3-editor/SKILL.md))
+### Direct & edit
+
+- **Write shots, not graphs** — describe the scene and dialogue; preview live video and audio as it samples.
+- **Full timeline** — trim, split, speed-ramp, crop/reframe, compare takes side by side, and export MP4 or Transparent WebM.
+- **Seamless joins** — extend forward/back, bridge, or merge cuts carrying real frames and audio without clipped speech.
+- **Draft to 1088p final** — iterate fast in Draft, Finish draft (or Finish all drafts) up to 1920px, and polish with Fix faces, Edit with prompt, or 2× upscaling.
+- **Sound & QA** — mix music and narration with volume curves, catch jump cuts or drift with automatic Checks, and pin frame Notes.
+
+### Cast & motion transfer
+
+- **Consistent cast** — attach up to 8 reference pictures, a voice, or a RefMod per member and share them via the Cast catalog.
+- **Automatic `@Name` linking** — type or paste `@Name` (or pick from autocomplete) to link visual cast and voices on the fly.
+- **Motion transfer (up to 30 s)** — swap a performer in-scene, move their performance into a new scene, or drive pose choreography with Natural Skin (1088p) presets and exact source audio. ([Guide](docs/motion-transfer.md))
+
+### Game sprites
+
+- **Sprites workspace** — build 4- and 8-direction cycles with Close loop, BiRefNet cutouts, and live Walk preview.
+- **Single-frame pose fixer (`F`)** — repair one bad pose via AI latent inpaint, 0-GPU alpha brush, or ±1f nudge without re-rendering.
+- **Props & atlases** — generate 4+ MP P-H3-Image props/turnarounds and export Animwright PNG/WebP atlases. ([Guide](docs/sprites.md))
+
+### Models, AI writer & agents
+
+- **Flexible models** — 13 built-in H3 profiles (HyperFlow Flash, MiniMax H3, Turbo, PRISM, Sulphur 3, TriPRISM, and more), Hybrid block swap, custom checkpoints, LoRAs, and model patches. ([Models](docs/models.md))
+- **Vision AI writer** — draft or rewrite shots from your cast and reference images via local ComfyUI, OpenAI-compatible, Anthropic, Gemini, or Ollama models.
+- **Agent-ready API** — automate the entire editor over HTTP with the included skill and zero-dependency Python client. ([Agent skill](skills/h3-editor/SKILL.md))
 
 > [!NOTE]
 > Everything above works out of the box with no other custom node packs required (optional integrations exist for RefMods, VOSR2, and custom model patch nodes).
