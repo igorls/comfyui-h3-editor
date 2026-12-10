@@ -39,7 +39,7 @@ try:
 except ImportError:
     from policy import H3_BLOCKS, HYPERFLOW_DROPPED, dotted_lora_key, hyperflow_lora_key, premapped_blocks
 
-GRID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "h3_silu_temb_grid.safetensors")
+GRID_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "h3_silu_temb_grid.safetensors")
 PREFIXES = ("model.diffusion_model.", "diffusion_model.")
 LORA_PART = re.compile(r"\.(lora_A|lora_B|lora_down|lora_up|lora_mid|alpha|dora_scale)(\.weight)?$")
 FACTORIZED = ("LowRankLinear", "SplitQKV")

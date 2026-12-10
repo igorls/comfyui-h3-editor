@@ -9,9 +9,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-import h3image
-import project
-import sprite
+from h3_editor import h3image
+from h3_editor import project
+from h3_editor import sprite
 
 
 def _make_box_frame(size, box, fill=(40, 90, 160), bg="white"):
@@ -459,7 +459,7 @@ class NodesAndApiRegistrationTest(unittest.TestCase):
         import ast
 
         root = Path(__file__).resolve().parent.parent
-        nodes_src = (root / "nodes.py").read_text(encoding="utf-8")
+        nodes_src = (root / "h3_editor" / "nodes.py").read_text(encoding="utf-8")
         nodes_tree = ast.parse(nodes_src, filename="nodes.py")
         classes = {n.name for n in nodes_tree.body if isinstance(n, ast.ClassDef)}
         self.assertIn("H3DefringeMatte", classes)
@@ -468,7 +468,7 @@ class NodesAndApiRegistrationTest(unittest.TestCase):
         self.assertIn('"H3DefringeMatte": H3DefringeMatte', nodes_src)
         self.assertIn('"H3DefringeMatte": "H3 Defringe Matte"', nodes_src)
 
-        api_src = (root / "editor_api.py").read_text(encoding="utf-8")
+        api_src = (root / "h3_editor" / "editor_api.py").read_text(encoding="utf-8")
         ast.parse(api_src, filename="editor_api.py")
         self.assertIn('("GET", "/h3take/api/queue", "render_queue")', api_src)
         self.assertIn('("POST", "/h3take/api/queue/cancel", "cancel_queue")', api_src)

@@ -8,7 +8,7 @@ import unittest
 
 try:
     import numpy as np
-    import lips
+    from h3_editor import lips
 except ImportError:
     np = None
 

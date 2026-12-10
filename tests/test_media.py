@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-import media
+from h3_editor import media
 
 try:
     import av
@@ -45,7 +45,7 @@ class FfmpegTest(unittest.TestCase):
 class VideoInfoTest(unittest.TestCase):
     def test_shortest_clips_have_decodable_posters(self):
         # Load the API function at its three media boundaries, without starting ComfyUI.
-        source = Path(__file__).parents[1] / "editor_api.py"
+        source = Path(__file__).parents[1] / "h3_editor" / "editor_api.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         probe = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "probe_file")
 

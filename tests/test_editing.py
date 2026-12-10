@@ -1,9 +1,9 @@
 import copy
 import unittest
 
-import project as store
-from project import clean_title, copy_name, retarget
-from project import (UNKNOWN, accept_take, add_clip, add_linked, apply_op, close_gap, describe, fail_render, finish_render,
+from h3_editor import project as store
+from h3_editor.project import clean_title, copy_name, retarget
+from h3_editor.project import (UNKNOWN, accept_take, add_clip, add_linked, apply_op, close_gap, describe, fail_render, finish_render,
                      item_end, merge, new_project, plan_render, add_pending, set_speed, set_transition, split_item, update_clip,
                      update_item)
 

@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 
-import looks
+from h3_editor import looks
 
 
 class LookLibraryTest(unittest.TestCase):

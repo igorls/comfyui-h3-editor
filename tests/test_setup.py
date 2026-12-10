@@ -10,8 +10,8 @@ import unittest
 import urllib.error
 import urllib.request
 
-import fetch
-import project as store
+from h3_editor import fetch
+from h3_editor import project as store
 
 DOWNLOADS = [entry for entry in store.SETUP_FILES if not entry.get("manual")]
 EVERY_FIRST_NAME = {entry["needs"][0] for entry in store.SETUP_FILES}

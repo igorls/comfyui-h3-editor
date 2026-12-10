@@ -61,7 +61,7 @@ def folder():
         import folder_paths
         return os.path.join(folder_paths.models_dir, "matting")
     except ImportError:
-        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "matting")
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "matting")
 
 
 def missing():

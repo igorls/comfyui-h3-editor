@@ -14,8 +14,8 @@ try:
     import comfy.patcher_extension
     from comfy.quant_ops import QuantizedTensor
 
-    import h3lora
-    import hyperflow
+    from h3_editor import h3lora
+    from h3_editor import hyperflow
 except ImportError:
     torch = None
 

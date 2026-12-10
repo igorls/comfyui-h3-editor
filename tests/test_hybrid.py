@@ -4,8 +4,8 @@ import struct
 import tempfile
 import unittest
 
-import hybrid
-import project as store
+from h3_editor import hybrid
+from h3_editor import project as store
 
 
 def _make_safetensors(path, header_dict):

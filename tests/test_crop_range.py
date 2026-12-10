@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import project as store
+from h3_editor import project as store
 
 
 class CropRangeTest(unittest.TestCase):

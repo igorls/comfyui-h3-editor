@@ -17,9 +17,9 @@ from unittest import mock
 import numpy as np
 from PIL import Image
 
-import fetch
-import project as store
-import sprite
+from h3_editor import fetch
+from h3_editor import project as store
+from h3_editor import sprite
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -83,7 +83,7 @@ def _load_editor_api(models_dir, output_dir, node_mappings=None, file_lists=None
     server = _make_fake_server()
 
     pkg = types.ModuleType(pkg_name)
-    pkg.__path__ = [str(REPO_ROOT)]
+    pkg.__path__ = [str(REPO_ROOT / "h3_editor")]
     patched = {
         "folder_paths": folder_paths,
         "nodes": comfy_nodes,
@@ -97,10 +97,10 @@ def _load_editor_api(models_dir, output_dir, node_mappings=None, file_lists=None
         "archive", "cuts", "listen", "lips", "scene", "detail", "media",
         "vosr2", "looks", "patches", "policy", "hold_cache", "hybrid",
     ):
-        patched[f"{pkg_name}.{sub}"] = importlib.import_module(sub)
+        patched[f"{pkg_name}.{sub}"] = importlib.import_module(f"h3_editor.{sub}")
 
     with mock.patch.dict(sys.modules, patched):
-        spec = importlib.util.spec_from_file_location(f"{pkg_name}.editor_api", REPO_ROOT / "editor_api.py")
+        spec = importlib.util.spec_from_file_location(f"{pkg_name}.editor_api", REPO_ROOT / "h3_editor" / "editor_api.py")
         mod = importlib.util.module_from_spec(spec)
         sys.modules[f"{pkg_name}.editor_api"] = mod
         spec.loader.exec_module(mod)

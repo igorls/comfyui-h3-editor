@@ -10,8 +10,8 @@ import zipfile
 import numpy as np
 from PIL import Image, ImageDraw
 
-import project
-import sprite
+from h3_editor import project
+from h3_editor import sprite
 
 
 class SpriteProjectTest(unittest.TestCase):

@@ -29,7 +29,7 @@ def main():
             raise RuntimeError(error.read().decode()) from error
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from project import snap_frames
+    from h3_editor.project import snap_frames
     end = snap_frames(args.seconds) - 1
     a = "Monochrome graphite pencil drawing on white paper, visible crosshatching, flat hand-drawn illustration, black and white only"
     b = "Vivid colorful three-dimensional clay animation, sculpted plasticine texture, saturated orange and blue, miniature studio lighting"

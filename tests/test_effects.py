@@ -1,7 +1,7 @@
 import unittest
 
-import project as store
-from project import (accept_effect_take, add_effect, apply_op, describe, effect_stale, export_command, export_plan, new_project,
+from h3_editor import project as store
+from h3_editor.project import (accept_effect_take, add_effect, apply_op, describe, effect_stale, export_command, export_plan, new_project,
                      remove_effect, update_effect)
 
 

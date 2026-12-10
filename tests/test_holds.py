@@ -7,7 +7,7 @@ import unittest
 try:
     import torch
     import safetensors.torch
-    import holds
+    from h3_editor import holds
 except ImportError:
     torch = None
 

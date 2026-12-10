@@ -4,11 +4,11 @@ import pathlib
 import unittest
 from unittest import mock
 
-import project
+from h3_editor import project
 
 
 def cancellation(comfy, queue):
-    tree = ast.parse((pathlib.Path(__file__).parents[1] / "editor_api.py").read_text(encoding="utf-8"))
+    tree = ast.parse((pathlib.Path(__file__).parents[1] / "h3_editor" / "editor_api.py").read_text(encoding="utf-8"))
     function = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "stop_renders")
     namespace = {"comfy": comfy, "comfy_queue": queue, "store": project, "Refused": RuntimeError}
     exec(compile(ast.Module(body=[function], type_ignores=[]), "editor_api.py", "exec"), namespace)

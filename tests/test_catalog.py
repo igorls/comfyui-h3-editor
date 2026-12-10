@@ -1,6 +1,6 @@
 import unittest
 
-from project import add_cast, cast_assets, cast_edited, cast_from_catalog, catalog_state, find_cast, save_to_catalog, update_cast
+from h3_editor.project import add_cast, cast_assets, cast_edited, cast_from_catalog, catalog_state, find_cast, save_to_catalog, update_cast
 
 
 def moved(found, subfolder):

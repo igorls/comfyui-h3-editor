@@ -2,10 +2,10 @@ import copy
 import re
 import unittest
 
-import project as project_module
+from h3_editor import project as project_module
 
-from policy import bridge_spans, legal_length, video_span
-from project import (clean_conditioner_url, conditioners_for, project_models, projection_for, projections_for, small_encoder_size, add_sound, remove_sound, update_sound, MODELS, PRESET_LIMIT, PROFILES, REALISM_LORAS, REFINE_TAIL, active_take, add_cast, add_clip, apply_op, cast_pictures, clean_checkpoints,
+from h3_editor.policy import bridge_spans, legal_length, video_span
+from h3_editor.project import (clean_conditioner_url, conditioners_for, project_models, projection_for, projections_for, small_encoder_size, add_sound, remove_sound, update_sound, MODELS, PRESET_LIMIT, PROFILES, REALISM_LORAS, REFINE_TAIL, active_take, add_cast, add_clip, apply_op, cast_pictures, clean_checkpoints,
                      clip_prompt, describe, encoder_status, update_cast, export_command, export_plan, finals_status,
                      frame_of, installed_profile, is_hyperflow, item_length, linked_length, lora_status, new_project, pick_file,
                      plan_render, profile_status, project_models, refmod_graph, render_graph, render_models, set_project, slug, update_clip,
@@ -14,7 +14,7 @@ from project import (clean_conditioner_url, conditioners_for, project_models, pr
 HYPERFLOW = set(PROFILES["hyperflow"]["unet"] + PROFILES["hyperflow"]["unet_text"])
 BASE_TURBO = set(PROFILES["h3_turbo"]["unet"] + PROFILES["h3_turbo"]["unet_text"] + [PROFILES["h3_turbo"]["lora"][0]])
 FINALS = {MODELS["latent_upscaler"], MODELS["lora"]}
-from prompting import compose_prompt, compose_reference_prompt, tag_subjects
+from h3_editor.prompting import compose_prompt, compose_reference_prompt, tag_subjects
 
 
 def clip(**extra):
@@ -2131,7 +2131,7 @@ class MotionTransferIntegrationTest(unittest.TestCase):
             self.assertNotIn(key, plate_hit)
 
     def test_motion_setup_files_and_status_are_pinned_and_grouped(self):
-        import fetch
+        from h3_editor import fetch
 
         for entry in project_module.MOTION_SETUP_FILES:
             url = project_module.setup_url(entry)

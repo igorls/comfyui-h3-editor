@@ -4,7 +4,7 @@ import unittest
 
 try:
     import numpy as np
-    import joins
+    from h3_editor import joins
 except ImportError:
     np = None
 

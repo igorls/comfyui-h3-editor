@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import hold_cache
+from h3_editor import hold_cache
 
 
 class ProjectCacheTest(unittest.TestCase):

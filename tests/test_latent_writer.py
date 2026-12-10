@@ -7,7 +7,7 @@ from unittest import mock
 
 try:
     import torch
-    from latent_writer import (
+    from h3_editor.latent_writer import (
         audio_pcm,
         carry_tail,
         encode_audio,

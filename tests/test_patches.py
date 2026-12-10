@@ -1,9 +1,9 @@
 import copy
 import unittest
 
-import patches
-import project as project_module
-from project import (MODELS, PROFILES, apply_op, clean_patches, describe, new_project, plan_render, project_patches,
+from h3_editor import patches
+from h3_editor import project as project_module
+from h3_editor.project import (MODELS, PROFILES, apply_op, clean_patches, describe, new_project, plan_render, project_patches,
                      render_graph, render_models, rest_patches, set_project)
 
 HYPERFLOW = set(PROFILES["hyperflow"]["unet"] + PROFILES["hyperflow"]["unet_text"])

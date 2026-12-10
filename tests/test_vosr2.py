@@ -6,8 +6,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-import media
-import vosr2
+from h3_editor import media
+from h3_editor import vosr2
 
 
 class VosrDiscoveryTest(unittest.TestCase):

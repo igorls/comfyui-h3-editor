@@ -1,8 +1,8 @@
 import unittest
 
-import project as store
-import vosr2
-from project import add_clip, add_pending, finish_render, new_project, plan_render
+from h3_editor import project as store
+from h3_editor import vosr2
+from h3_editor.project import add_clip, add_pending, finish_render, new_project, plan_render
 
 FILES = {"relayvsr/relayvsr_x2_lightx2v_int8_convrot.safetensors", "relayvsr/relayvsr_flash_vae_x2_fp32.safetensors"}
 

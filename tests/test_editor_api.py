@@ -12,8 +12,8 @@ import types
 import unittest
 from unittest import mock
 
-import fetch
-import project as store
+from h3_editor import fetch
+from h3_editor import project as store
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -40,9 +40,9 @@ def _load_editor_api(models_dir, output_dir, node_mappings=None, file_lists=None
     comfy_nodes = types.ModuleType("nodes")
     comfy_nodes.NODE_CLASS_MAPPINGS = dict(node_mappings or {})
 
-    # Wire a lightweight package pointing at REPO_ROOT so editor_api's relative imports resolve cleanly.
+    # Wire a lightweight package pointing at h3_editor/ so editor_api's relative imports resolve cleanly.
     pkg = types.ModuleType(pkg_name)
-    pkg.__path__ = [str(REPO_ROOT)]
+    pkg.__path__ = [str(REPO_ROOT / "h3_editor")]
     patched = {
         "folder_paths": folder_paths,
         "nodes": comfy_nodes,
@@ -50,11 +50,11 @@ def _load_editor_api(models_dir, output_dir, node_mappings=None, file_lists=None
         f"{pkg_name}.fetch": fetch,
         f"{pkg_name}.project": store,
     }
-    for sub in ("archive", "cuts", "listen", "lips", "scene", "detail", "media", "vosr2", "looks", "patches", "policy"):
-        patched[f"{pkg_name}.{sub}"] = importlib.import_module(sub)
+    for sub in ("archive", "cuts", "listen", "lips", "scene", "detail", "media", "vosr2", "looks", "patches", "policy", "hybrid"):
+        patched[f"{pkg_name}.{sub}"] = importlib.import_module(f"h3_editor.{sub}")
 
     with mock.patch.dict(sys.modules, patched):
-        spec = importlib.util.spec_from_file_location(f"{pkg_name}.editor_api", REPO_ROOT / "editor_api.py")
+        spec = importlib.util.spec_from_file_location(f"{pkg_name}.editor_api", REPO_ROOT / "h3_editor" / "editor_api.py")
         mod = importlib.util.module_from_spec(spec)
         sys.modules[f"{pkg_name}.editor_api"] = mod
         spec.loader.exec_module(mod)

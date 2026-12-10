@@ -33,7 +33,8 @@ from . import hybrid
 from . import project as store
 from .policy import editor_id, group_by_model
 
-PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "editor")
+PACK_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PAGE = os.path.join(PACK_ROOT, "editor")
 
 
 def root():
@@ -262,7 +263,7 @@ async def sheet(request):
 def pack_version():
     """The pack's release, as pyproject.toml names it: shown in the editor, so a screenshot says which one it is."""
     try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pyproject.toml"), encoding="utf-8") as f:
+        with open(os.path.join(PACK_ROOT, "pyproject.toml"), encoding="utf-8") as f:
             for line in f:
                 key, _, value = line.partition("=")
                 if key.strip() == "version":

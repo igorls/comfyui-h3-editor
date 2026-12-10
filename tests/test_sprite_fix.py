@@ -12,14 +12,14 @@ from PIL import Image, ImageDraw
 
 try:
     import torch
-    import latent_writer
+    from h3_editor import latent_writer
 except ImportError:
     torch = None
     latent_writer = None
 
-import policy
-import project
-import sprite
+from h3_editor import policy
+from h3_editor import project
+from h3_editor import sprite
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -166,7 +166,7 @@ class WriteHoldsSingleFrameTest(unittest.TestCase):
             self.assertEqual(mask[0, 0, s, 2:, :].max().item(), 0.0)
 
     def test_nodes_h3take_defines_and_forwards_region_frame_and_pooled_region(self):
-        src = (ROOT / "nodes.py").read_text(encoding="utf-8")
+        src = (ROOT / "h3_editor" / "nodes.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
         h3take = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "H3Take")
         methods = {n.name: n for n in h3take.body if isinstance(n, ast.FunctionDef)}

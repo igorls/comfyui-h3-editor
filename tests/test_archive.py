@@ -5,8 +5,8 @@ import tempfile
 import unittest
 import zipfile
 
-import archive
-import project as project_module
+from h3_editor import archive
+from h3_editor import project as project_module
 
 ROOT = "h3take_projects"
 

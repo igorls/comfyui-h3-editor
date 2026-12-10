@@ -1,6 +1,6 @@
 import unittest
 
-from project import project_card
+from h3_editor.project import project_card
 
 
 def take(name, poster=True):

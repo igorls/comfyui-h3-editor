@@ -11,9 +11,9 @@ from unittest import mock
 import numpy as np
 from aiohttp import web
 
-import alpha_video
-import media
-import project as store
+from h3_editor import alpha_video
+from h3_editor import media
+from h3_editor import project as store
 from test_editor_api import _load_editor_api
 
 
