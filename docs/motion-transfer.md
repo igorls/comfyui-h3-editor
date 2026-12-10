@@ -6,25 +6,20 @@ Open **Motion transfer** from **Generate**, a clip's context menu, or **Takes**.
 
 ## Modes
 
-| Mode | Best for | Extra models needed |
-|---|---|---|
-| **Replace character in scene** | Swapping the performer inside the original footage & background | SAM 3.1 + Character Swap LoRA (zero-halo plate compositing; optional pose reinforcement) |
-| **New scene** | Putting a character in a brand-new outfit/environment following the source video's motion | None — works with HyperFlow + finals alone (optional pose lock for conflicting poses) |
-| **New scene from pose** | Pose-guided choreography driven by skeleton keypoints | RT-DETR + SDPose + H3 Fun ControlNet Union 2.0 |
+- **Replace character in scene** — Swap the performer inside the original footage and background using SAM 3.1, Character Swap LoRA, and zero-halo plate compositing (with optional pose reinforcement).
+- **New scene** — Move the performer's motion into a brand-new outfit and environment with pure video-ref motion transfer. Requires no extra SAM 3.1 or pose packs (optional pose lock is available for conflicting poses).
+- **New scene from pose** — Pose-guided choreography driven by skeleton keypoints using RT-DETR, gated SDPose, and H3 Fun ControlNet Union 2.0.
 
-- **Style matching (Replace & New scene):** Choose **Auto**, **Match scene lighting (Photoreal)**, or **Keep reference style** (for stylized/anime characters).
-- **Zero-halo plate (Replace):** Preserves the real source background cleanly around the replaced performer.
+In **Replace** and **New scene**, choose **Auto**, **Match scene lighting (Photoreal)**, or **Keep reference style** (for stylized or anime characters). **Zero-halo plate** (Replace) keeps the real source background cleanly intact around the swapped performer.
 
 ## Render quality presets
 
-| Option | Output | Pipeline |
-|---|---|---|
-| **Natural Skin · Fast (1088p)** *(default)* | `1088p` | `768p` Pass-1 + Pass-2 1088p matte-skin refine (`107f` double-latent-carry relay windows on long clips) |
-| **Natural Skin · Max (1088p)** | `1088p` | Deeper Pass-2 1088p refine for maximum facial and fabric detail |
-| **Fast Sharp (768p + RelayVSR 2×)** | `1088p` | `768p` generation upscaled 2× via RelayVSR before lossless 1080p plate composite |
-| **Draft (quick preview)** | `544×960` | Fast 6-step single-pass preview (`124f` windows); stays sticky across edits while keeping your final preset ready for **Re-render final** |
-| **Classic Final** | Project Final size | Legacy single-pass / standard refine |
-| **Classic Sharp (544p + RelayVSR 2×)** | `1088p` | `544p` masked generation upscaled 2× via RelayVSR |
+- **Natural Skin · Fast (1088p)** *(default)* — `768p` Pass-1 + Pass-2 1088p matte-skin refine, using `107f` double-latent-carry relay windows on long clips.
+- **Natural Skin · Max (1088p)** — Deeper Pass-2 1088p refine for maximum facial and fabric detail.
+- **Fast Sharp (768p + RelayVSR 2×)** — `768p` generation upscaled 2× via RelayVSR before lossless 1080p plate compositing.
+- **Draft (quick preview)** — Fast 6-step `544×960` single-pass preview (`124f` windows); stays sticky across edits while keeping your chosen final preset ready for **Re-render final**.
+- **Classic Final** — Legacy single-pass / standard refine at the project's Final size.
+- **Classic Sharp (544p + RelayVSR 2×)** — `544p` masked generation upscaled 2× via RelayVSR to 1088p.
 
 ## Long clips (up to 30 seconds)
 
