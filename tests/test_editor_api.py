@@ -646,5 +646,61 @@ class RefModApiRoutesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("integrated_multimodal_description:", data2["prompt"])
 
 
+@unittest.skipIf(shutil.which("ffmpeg") is None, "ffmpeg is not installed")
+class CutChecksAndContinuityApiTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.models_dir = os.path.join(self.tmp.name, "models")
+        self.output_dir = os.path.join(self.tmp.name, "output")
+        os.makedirs(self.models_dir, exist_ok=True)
+        os.makedirs(self.output_dir, exist_ok=True)
+        self.api, self.folder_paths, self.comfy_nodes = _load_editor_api(self.models_dir, self.output_dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    async def test_score_cuts_and_continuity_detect_edge_fade_dips_and_clear_with_audio_crossfade(self):
+        data = store.new_project("continuity_demo")
+        park = store.add_cast(data, {"name": "Park", "file": "park.png", "description": "moonlit park"})
+        items = []
+        clips_dir = os.path.join(self.output_dir, "clips")
+        os.makedirs(clips_dir, exist_ok=True)
+        colors = ("red", "blue", "green", "purple", "orange", "teal")
+        for idx, color in enumerate(colors):
+            fname = f"c{idx}.mp4"
+            fpath = os.path.join(clips_dir, fname)
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", f"color={color}:s=96x54:r=24:d=3",
+                "-f", "lavfi", "-i", f"anoisesrc=d=3:r=48000:a=0.25:seed={idx + 1}",
+                "-t", "3", "-c:v", "libx264", "-c:a", "aac", fpath,
+            ], check=True, timeout=30)
+            clip, item = store.add_clip(data, {"name": f"Shot {idx + 1}", "cast": [park["id"]], "seconds": 3})
+            store.accept_take(data, clip["id"], {"id": f"t{idx}", "frames": 72, "file": fname, "subfolder": "clips", "quality": "draft"})
+            store.update_item(data, item["id"], {"in": 12, "out": 48, "fade_in": 3 if idx > 0 else 0, "fade_out": 3 if idx < 5 else 0}, ripple=True)
+            items.append(item)
+
+        with mock.patch.dict(sys.modules, {"folder_paths": self.folder_paths, "nodes": self.comfy_nodes}):
+            rows = await self.api.score_cuts(data)
+            self.assertEqual(len(rows), 5)
+            self.assertTrue(all(r["sound"].get("composed") for r in rows))
+            self.assertTrue(all(r["sound"]["kind"] == "dip" for r in rows), rows)
+            cont = await self.api.score_continuity(data, rows)
+            kinds = {c["kind"] for c in cont}
+            self.assertIn("audio_dips", kinds)
+            self.assertIn("framing_resets", kinds)
+            self.assertIn("fragmented_cut", kinds)
+
+            # Switch from edge fades to hard-cut audio_crossfade=6: dips disappear cleanly.
+            store.set_project(data, {"audio_crossfade": 6})
+            for item in items:
+                store.update_item(data, item["id"], {"fade_in": 0, "fade_out": 0})
+            rows2 = await self.api.score_cuts(data)
+            self.assertTrue(all(r["sound"]["kind"] == "continuous" for r in rows2), rows2)
+            cont2 = await self.api.score_continuity(data, rows2)
+            self.assertNotIn("audio_dips", {c["kind"] for c in cont2})
+            self.assertNotIn("audio_resets", {c["kind"] for c in cont2})
+
+
 if __name__ == "__main__":
     unittest.main()

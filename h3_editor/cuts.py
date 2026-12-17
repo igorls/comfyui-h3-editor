@@ -396,12 +396,38 @@ def local(a, b):
     return float(np.percentile(np.abs(a - b).reshape(H // 6, 6, W // 6, 6).mean(axis=(1, 3)), 95))
 
 
-def measure(before, after):
+def _effective_motion(b_steps, a_steps, floor=0.0):
+    """Typical frame-to-frame motion around a cut, handling 2D animation on twos cleanly.
+
+    In 2D anime animated on twos (even with background camera pan or glow), same-parity offsets (-4, -2, +2, +4)
+    all jump on cel updates while opposite-parity offsets (-5, -3, -1, +1, +3, +5) stay much smaller. Because a
+    symmetric window around a cel update contains 6 opposite-parity steps and only 4 same-parity steps, plain
+    median picks the quiet in-between frames and turns every cel update into a false cut / '2 frames of another
+    picture' alert. Requiring at least max(2, len-1) elevated same-parity steps preserves genuine single cuts and
+    1-2 frame stray shots (which elevate at most 1 same-parity neighbor).
+    """
+    around = list(b_steps) + list(a_steps)
+    if not around:
+        return float(floor)
+    same_parity = list(reversed(b_steps))[1::2] + list(a_steps)[1::2]
+    opp_parity = list(reversed(b_steps))[0::2] + list(a_steps)[0::2]
+    if len(same_parity) >= 2 and len(opp_parity) >= 2:
+        opp_med = float(np.median(opp_parity))
+        same_med = float(np.median(same_parity))
+        base = max(opp_med, 0.01)
+        elevated = sum(1 for s in same_parity if s >= 1.5 * base and s >= 0.04)
+        if same_med >= 0.04 and same_med >= 1.8 * base and elevated >= max(2, len(same_parity) - 1):
+            return max(float(floor), same_med)
+    return max(float(floor), float(np.median(around)))
+
+
+def measure(before, after, motion_floor=0.0):
     """The numbers for one cut. before: the outgoing frames, last one last. after: the incoming frames, first one first."""
     a, b = luma(before[-1]), luma(after[0])
     step = local(a, b)
-    around = [local(luma(x), luma(y)) for x, y in list(zip(before[:-1], before[1:])) + list(zip(after[:-1], after[1:]))]
-    motion = float(np.median(around)) if around else 0.0
+    b_steps = [local(luma(x), luma(y)) for x, y in zip(before[:-1], before[1:])]
+    a_steps = [local(luma(x), luma(y)) for x, y in zip(after[:-1], after[1:])]
+    motion = _effective_motion(b_steps, a_steps, floor=motion_floor)
     sa, sb = blurred(a), blurred(b)
     da, db = sa - sa.mean(), sb - sb.mean()
     spread = float(np.sqrt((da * da).sum() * (db * db).sum()))
@@ -452,20 +478,29 @@ def whole(path, command=plain):
     return np.frombuffer(raw, dtype=np.uint8).reshape(-1, H, W, 3).astype(np.float32) / 255.0
 
 
-def find_cuts(pictures):
+def find_cuts(pictures, *, single_take=False):
     """The cuts inside a run of frames: [{"at", kind, score, notes, ...}], at being the first frame after the cut.
 
     A shot of STRAY frames or fewer between two cuts is one finding, a stray frame, with "frames" saying how many.
+    When single_take is True (inside one generated take), stepped animation cadence (e.g. 2D anime animated on twos
+    where held frames < 0.025 interleave with active cel updates >= 0.08 across the take) sets a motion floor so
+    cel advances near the take's edges are not flagged as stray cuts.
     """
     y = [luma(p.astype(np.float64)) for p in pictures]
     steps = [local(a, b) for a, b in zip(y[:-1], y[1:])]
+    motion_floor = 0.0
+    if single_take and len(steps) >= 12:
+        held = [s for s in steps if s < 0.025]
+        active = [s for s in steps if s >= 0.08]
+        if len(held) / float(len(steps)) >= 0.20 and len(active) / float(len(steps)) >= 0.30:
+            motion_floor = float(np.median(active))
     found = []
     for k, step in enumerate(steps):
         if step <= 0.02:
             continue                                   # under what any cut is allowed: not worth measuring
         before = pictures[max(0, k - N + 1):k + 1].astype(np.float64)
         after = pictures[k + 1:k + 1 + N].astype(np.float64)
-        m = measure(before, after)
+        m = measure(before, after, motion_floor=motion_floor)
         verdict = judge(m)
         if verdict["kind"] != "continuous":
             found.append(dict(verdict, at=k + 1, **{name: round(value, 4) for name, value in m.items()}))
@@ -505,7 +540,7 @@ def find_inside(pictures):
     frames, with no cut). at is the first frame of the change.
     """
     found = []
-    hard = find_cuts(pictures)
+    hard = find_cuts(pictures, single_take=True)
     hard = [cut for cut in hard if cut["kind"] != "jump" or cut["step"] >= POP]
     for cut in hard:
         stray = cut["kind"] == "stray frame"
@@ -577,6 +612,112 @@ def find_still(pictures):
             rows.append({"at": at, "kind": "still", "frames": count, "score": 55,
                          "notes": ["almost nothing moves for %.1f s" % (count / float(FPS))]})
     return sorted(rows, key=lambda row: row["at"])
+
+
+def border_signature(rgb):
+    """Normalized coarse luma vector of the upper half and outer left/right margins (the background framing).
+
+    Less sensitive to foreground subjects in the center, so independent clips that repeatedly snap back to the
+    same static reference plate show high cosine similarity.
+    """
+    sb = blurred(luma(rgb.astype(np.float64)))
+    mask = np.zeros_like(sb, dtype=bool)
+    mask[:sb.shape[0] // 2, :] = True
+    margin = max(1, sb.shape[1] // 5)
+    mask[:, :margin] = True
+    mask[:, -margin:] = True
+    vec = sb[mask]
+    vec = vec - vec.mean()
+    norm = float(np.sqrt((vec * vec).sum()))
+    return vec / norm if norm > 1e-9 else np.zeros_like(vec)
+
+
+def summarize_visual_continuity(cut_rows, items_meta, bg_vectors=None, cast_reuse=None):
+    """Timeline-level visual continuity findings that spot 'glued-up independent clips'.
+
+    cut_rows    list of cut dicts from score_cuts (with kind, movement, parts, at)
+    items_meta  list of dicts per rendered timeline item: {id, name, start, length, linked, anchored}
+    bg_vectors  optional list of (item_id, name, start, vector) from border_signature()
+    cast_reuse  optional list of {name, pictures, clips} for single-image Cast references reused across unlinked clips
+    """
+    findings = []
+    total_cuts = len(cut_rows)
+    if total_cuts >= 4:
+        broken = [
+            c for c in cut_rows
+            if (c.get("movement") or {}).get("kind") in ("stops", "reverses")
+            or (c.get("parts") or {}).get("kind") in ("stops", "swaps")
+        ]
+        ratio = len(broken) / float(total_cuts)
+        if len(broken) >= 3 and ratio >= 0.35:
+            score = round(max(25.0, min(65.0, 88.0 - 85.0 * ratio)))
+            findings.append({
+                "kind": "momentum_breaks",
+                "sev": "bad" if score < 40 else "warn",
+                "score": score,
+                "at": broken[0]["at"],
+                "cuts": [c["at"] for c in broken],
+                "notes": [
+                    "%d of %d cuts break camera or subject momentum (movement stops or reverses across edits)"
+                    % (len(broken), total_cuts)
+                ],
+                "fix": "Trim clips while action and camera motion are still carrying through, match movement direction across edits, or bridge connected shots.",
+            })
+
+    # Detect clips repeatedly snapping back to the same static framing (either via background layout similarity or
+    # via a single-picture location/background Cast reference reused across many unlinked clips).
+    reset_reasons = []
+    reset_at = 0
+    if bg_vectors and len(bg_vectors) >= 4:
+        matched_ids = set()
+        for i in range(len(bg_vectors)):
+            for j in range(i + 2, len(bg_vectors)):
+                if float(bg_vectors[i][3] @ bg_vectors[j][3]) >= 0.72:
+                    matched_ids.add(bg_vectors[i][0])
+                    matched_ids.add(bg_vectors[j][0])
+        if len(matched_ids) >= 3 and len(matched_ids) / float(len(bg_vectors)) >= 0.30:
+            reset_reasons.append("%d non-adjacent clips snap back to near-identical background framing" % len(matched_ids))
+            first_match = next((row[2] for row in bg_vectors if row[0] in matched_ids), 0)
+            reset_at = first_match
+
+    single_ref_hits = [r for r in (cast_reuse or []) if r.get("pictures", 0) == 1 and r.get("unlinked_clips", 0) >= 4]
+    if single_ref_hits:
+        top = max(single_ref_hits, key=lambda r: r["unlinked_clips"])
+        reset_reasons.append("single-image reference @%s is reused across %d unlinked clips" % (top["name"], top["unlinked_clips"]))
+        if not reset_at and top.get("first_at") is not None:
+            reset_at = top["first_at"]
+
+    if reset_reasons:
+        findings.append({
+            "kind": "framing_resets",
+            "sev": "warn",
+            "score": 52 if len(reset_reasons) == 1 else 38,
+            "at": reset_at,
+            "notes": ["; ".join(reset_reasons)],
+            "fix": "Add multi-angle pictures to reused Cast references, vary shot scale and camera angle between cuts, or connect consecutive beats with extend/bridge or grab-frame first/last pins.",
+        })
+
+    if len(items_meta) >= 6:
+        avg_sec = sum(m["length"] for m in items_meta) / float(len(items_meta) * FPS)
+        linked = sum(1 for m in items_meta if m.get("linked"))
+        anchored = sum(1 for m in items_meta if m.get("anchored"))
+        continuous_smooth = sum(
+            1 for c in cut_rows
+            if c.get("kind") == "continuous" and (c.get("movement") or {}).get("kind") in (None, "carries on")
+        )
+        if avg_sec <= 2.5 and linked == 0 and anchored == 0 and (total_cuts == 0 or continuous_smooth / float(total_cuts) < 0.15):
+            findings.append({
+                "kind": "fragmented_cut",
+                "sev": "warn",
+                "score": 55,
+                "at": items_meta[0]["start"],
+                "notes": [
+                    "%d short independent clips (avg %.1f s) with no linked joins (extend/bridge/merge) or first/last frame handoffs"
+                    % (len(items_meta), avg_sec)
+                ],
+                "fix": "Link related action beats with extend_after, bridge, or grab-frame first/last pins so shots flow as one continuous scene.",
+            })
+    return findings
 
 
 def inside(path, command=plain):

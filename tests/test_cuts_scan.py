@@ -77,6 +77,45 @@ class ScanTest(unittest.TestCase):
             frames.append(frame)
         self.assertEqual([r["kind"] for r in cuts.find_inside(np.stack(frames).astype(np.float32)) if r["kind"] == "fade"], [])
 
+    def test_stepped_anime_on_twos_is_not_flagged_as_stray_cuts(self):
+        # 2D anime animated on twos: even with background pan/glow moving on odd frames (~0.06),
+        # cel advances every 2 frames (~0.40) must not false-flag as '2 frames of another picture'.
+        frames = []
+        for idx in range(36):
+            cel = idx // 2
+            frame = np.full((54, 96, 3), 0.10 + 0.004 * idx)
+            # Slow background pan every frame + bold character cel advance every 2 frames.
+            bg_x = idx
+            frame[:, bg_x:bg_x + 4] = 0.25
+            x = 2 + cel * 3
+            frame[8:46, x:x + 36] = 0.78
+            frames.append(frame)
+        self.assertEqual(cuts.find_inside(np.stack(frames).astype(np.float32)), [])
+
+    def test_visual_continuity_summary_flags_momentum_framing_and_fragmentation(self):
+        cut_rows = [
+            {"at": 36 * n, "kind": "new shot", "movement": {"kind": "stops"}, "parts": {"kind": "stops"}}
+            for n in range(1, 7)
+        ]
+        items_meta = [
+            {"id": "i%d" % n, "name": "Shot %d" % n, "start": 36 * n, "length": 36, "linked": False, "anchored": False}
+            for n in range(7)
+        ]
+        base_bg = cuts.border_signature(picture(10).astype(np.float32))
+        bg_vectors = [("i%d" % n, "Shot %d" % n, 36 * n, base_bg) for n in range(7)]
+        cast_reuse = [{"name": "Park", "pictures": 1, "unlinked_clips": 5, "first_at": 0}]
+        findings = cuts.summarize_visual_continuity(cut_rows, items_meta, bg_vectors=bg_vectors, cast_reuse=cast_reuse)
+        kinds = {f["kind"] for f in findings}
+        self.assertEqual(kinds, {"momentum_breaks", "framing_resets", "fragmented_cut"})
+        # Connected continuous cut clears all three warnings.
+        good_cuts = [
+            {"at": 36 * n, "kind": "continuous", "movement": {"kind": "carries on"}, "parts": {"kind": "carries on"}}
+            for n in range(1, 7)
+        ]
+        good_items = [dict(m, linked=(n > 0)) for n, m in enumerate(items_meta)]
+        distinct_bg = [("i%d" % n, "Shot %d" % n, 36 * n, cuts.border_signature(picture(100 + n).astype(np.float32))) for n in range(7)]
+        self.assertEqual(cuts.summarize_visual_continuity(good_cuts, good_items, bg_vectors=distinct_bg, cast_reuse=[]), [])
+
 
 def grainy(seed, count):
     """Frames of one picture with fresh grain on each: they change from frame to frame, as a quiet take does, but

@@ -115,9 +115,12 @@ prompt guides ask for. Your job is the fields.
   on a precise moment, make that moment its own short shot, or record the line and
   use a track (below).
 - **sound** is the soundscape, and **music** is music laid under the shot. Music is
-  made per clip, so it changes at every cut. There is no music bed across the
-  timeline yet. For a continuous score, leave music empty and tell the user to lay
-  one over the export.
+  made per clip, so it changes at every cut. For a continuous score or shared room tone across
+  many cuts, leave per-clip `music` empty and lay a continuous ambience or music file on a
+  dedicated sound lane (`add_sound`). On touching hard cuts, prefer `audio_crossfade`
+  (`set_project` or `update_item`, e.g. `4` frames — uses clip handles without moving the visual
+  cut) instead of putting clip `fade_out` + `fade_in` on touching cuts, which creates audible
+  fade-to-zero silence dips.
 - H3 draws short words fairly well when you spell them out, for example "a sign with
   the word OPEN in large white capital letters". Check the detail sheet. It cannot
   reproduce logos, long text or a real app's interface. For product screens, logos and
@@ -451,9 +454,19 @@ ids, and each clip's state. Before you export, check:
   by the editor do not do this in normal use, so a mark here is worth a look. For a finished file of any origin,
   `python cuts.py --still FILE.mp4`, run from the H3 Editor pack's folder, lists the stretches that do not move;
   run it on your own edits too, since holding a clip on its last frame to fill a gap shows as frozen;
-- no cut scores low. `python scripts/h3.py cuts PROJECT` scores each place where two
-  rendered clips touch, 0 to 100, from the pictures. A `jump` (the same shot, the
-  subject pops) under 60 needs fixing: extend the first clip and let the second
+- no cut scores low, and no timeline continuity warning stays unaddressed. `python scripts/h3.py cuts PROJECT`
+  scores each place where two rendered clips touch (picture from the frames, sound from the
+  actual composed timeline mix including gains, speeds, fades, `audio_crossfade`, and extra sound
+  lanes) and reports timeline-level `cont:` findings:
+  - `cont: audio_dips`: repeated fade-to-zero valleys between clips (remove edge `fade_in`/`fade_out`
+    on touching cuts and enable `audio_crossfade`, e.g. `4`–`6` frames);
+  - `cont: audio_resets`: repeated level/timbre resets with no continuous ambience or music bed
+    underneath (enable `audio_crossfade`, balance clip `gain`, and add a continuous bed via `add_sound`);
+  - `cont: momentum_breaks` / `cont: framing_resets` / `cont: fragmented_cut`: camera/subject
+    motion repeatedly stops or reverses at cuts, independent clips keep snapping back to a single-image
+    Cast reference plate, or a rapid montage has zero linked/frame-anchored joins (vary angles, add
+    multi-angle Cast pictures, trim on motion, or link connected beats with `extend_after`/`bridge`/`grab-frame`).
+  A `jump` (the same shot, the subject pops) under 60 needs fixing: extend the first clip and let the second
   continue from its last frame, or give the second a different framing;
 - no clip changes place. The same `cuts` list has a `place: changes` line for a generated clip whose background,
   the person left out, is no longer what it was (20% or more), with the frame: a room that turned into another under

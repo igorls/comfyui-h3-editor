@@ -2793,6 +2793,68 @@ def clean_speed(value):
 # How loud a clip plays where it sits on the timeline: 1 is as rendered, 0 is silent, and
 # above 1 it is louder in the export. The same range as an added sound's.
 ITEM_GAIN = (0.0, 2.0)
+AUDIO_CROSSFADE_MAX = 24
+
+
+def clean_audio_crossfade(value, *, allow_none=False):
+    """Frames of equal-power audio crossfade across hard video cuts (0..24), or None to inherit the project default."""
+    if value is None and allow_none:
+        return None
+    if value in (None, ""):
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= AUDIO_CROSSFADE_MAX:
+        raise ValueError("audio_crossfade must be a whole number of frames from 0 to %s" % AUDIO_CROSSFADE_MAX)
+    return value
+
+
+def resolved_audio_crossfade(project, item):
+    """Hard-cut audio crossfade frames for one timeline item: its own value, or the project default."""
+    if isinstance(item, dict) and item.get("audio_crossfade") is not None:
+        return clean_audio_crossfade(item["audio_crossfade"])
+    return clean_audio_crossfade(project.get("audio_crossfade"))
+
+
+def plan_audio_crossfades(project, items, clips):
+    """Handle-backed audio crossfade frames for every touching hard cut on the timeline.
+
+    Returns (pre, post, xfade, declick) lists indexed by items position:
+      pre[i]     extra timeline frames of head handle borrowed before items[i]["in"]
+      post[i]    extra timeline frames of tail handle borrowed past items[i]["out"]
+      xfade[i]   sample-exact crossfade length (pre[i] + post[i - 1]) joining items[i - 1] -> items[i]
+      declick[i] True when audio_crossfade > 0 was requested at a touching hard cut but neither clip had handles
+    Visual timing never changes: pre[i] + post[i - 1] == xfade[i] cancels out in acrossfade.
+    """
+    count = len(items)
+    pre, post, xfade, declick = [0] * count, [0] * count, [0] * count, [False] * count
+    for i in range(1, count):
+        prev, curr = items[i - 1], items[i]
+        if item_end(prev) != curr["start"] or curr.get("transition"):
+            continue
+        wanted = resolved_audio_crossfade(project, curr)
+        if wanted <= 0:
+            continue
+        prev_speed = clean_speed(prev.get("speed"))
+        curr_speed = clean_speed(curr.get("speed"))
+        prev_take = active_take(clips.get(prev["clip"]) or {}) or {}
+        prev_src = int(prev_take.get("frames") or prev["out"])
+        tail_avail = max(0, int(math.floor((prev_src - int(prev["out"])) / prev_speed)))
+        head_avail = max(0, int(math.floor(int(curr["in"]) / curr_speed)))
+        max_tail = min(tail_avail, max(0, (item_length(prev) - 1) // 2))
+        max_head = min(head_avail, max(0, (item_length(curr) - 1) // 2))
+        use_head = min(wanted // 2, max_head)
+        use_tail = min(wanted - use_head, max_tail)
+        if use_head + use_tail < wanted:
+            use_head = min(wanted - use_tail, max_head)
+        if use_head + use_tail < wanted:
+            use_tail = min(wanted - use_head, max_tail)
+        actual = use_head + use_tail
+        if actual >= 1:
+            post[i - 1] = use_tail
+            pre[i] = use_head
+            xfade[i] = actual
+        else:
+            declick[i] = True
+    return pre, post, xfade, declick
 
 
 def clean_gain(value):
@@ -2992,12 +3054,13 @@ def export_command(project, paths, out_path, width=None, height=None, scale=1.0,
         FPS, width, height, width, height, FPS)
     sound = SOUND_FORMAT
 
-    def gap_segment(label, frames):
+    def gap_segment(label, frames, video_on=True):
         # color rounds duration up to the next frame. Bound the source, then select the exact
         # frame count (a decimal approximation of e.g. 10/24 alone can produce 11 frames).
         seconds = frames / float(FPS)
-        chains.append("color=c=black:s=%sx%s:r=%s:d=%.8f,trim=end_frame=%d,format=yuv420p,setsar=1,settb=1/%s[%sv]" % (
-            width, height, FPS, seconds, frames, FPS, label))
+        if video_on:
+            chains.append("color=c=black:s=%sx%s:r=%s:d=%.8f,trim=end_frame=%d,format=yuv420p,setsar=1,settb=1/%s[%sv]" % (
+                width, height, FPS, seconds, frames, FPS, label))
         chains.append("anullsrc=r=48000:cl=stereo:d=%.8f,atrim=end_sample=%d,%s[%sa]" % (
             seconds, frames * 48000 // FPS, sound, label))
 
@@ -3005,15 +3068,22 @@ def export_command(project, paths, out_path, width=None, height=None, scale=1.0,
     cursor = 0
     step = 0
 
-    def join(next_video, next_audio):
+    def join(next_video, next_audio, audio_xfade=0):
         nonlocal video, audio, step
         if video is None:
             video, audio = next_video, next_audio
             return
-        chains.append("[%s][%s][%s][%s]concat=n=2:v=1:a=1[j%sv][j%sa]" % (video, audio, next_video, next_audio, step, step))
-        chains.append("[j%sv]settb=1/%s[k%sv]" % (step, FPS, step))
+        if audio_xfade > 0:
+            chains.append("[%s][%s]concat=n=2:v=1:a=0[j%sv]" % (video, next_video, step))
+            chains.append("[j%sv]settb=1/%s[k%sv]" % (step, FPS, step))
+            chains.append("[%s][%s]acrossfade=ns=%d:c1=qsin:c2=qsin[j%sa]" % (audio, next_audio, audio_xfade * (48000 // FPS), step))
+        else:
+            chains.append("[%s][%s][%s][%s]concat=n=2:v=1:a=1[j%sv][j%sa]" % (video, audio, next_video, next_audio, step, step))
+            chains.append("[j%sv]settb=1/%s[k%sv]" % (step, FPS, step))
         video, audio = "k%sv" % step, "j%sa" % step
         step += 1
+
+    xf_pre, xf_post, xf_join, xf_declick = plan_audio_crossfades(project, items, clips)
 
     for index, item in enumerate(items):
         args += ["-i", paths[item["clip"]]]
@@ -3029,17 +3099,31 @@ def export_command(project, paths, out_path, width=None, height=None, scale=1.0,
         tempo = tempo_chain(speed)
         gain = clean_gain(item.get("gain"))
         frames = item_length(item)
-        samples = frames * 48000 // FPS
+        ext_pre, ext_post = xf_pre[index], xf_post[index]
+        a_frames = frames + ext_pre + ext_post
+        samples = a_frames * (48000 // FPS)
         take = active_take(clips[item["clip"]]) or {}
         source_frames = take.get("frames", last)
-        envelope = sound_envelope_filter({**item, "frames": frames, "seconds": source_frames / FPS,
-                                          "offset": first / FPS, "rate": speed,
-                                          **{key: min(item.get("_fade_frames", frames), item.get(key, 0))
-                                             for key in ("fade_in", "fade_out")},
-                                          "gain_points": [p for p in item.get("gain_points", []) if p["frame"] <= source_frames]})
-        chains.append("[%s:a]atrim=start=%.5f:end=%.5f,asetpts=PTS-STARTPTS,%s%s%s%s,apad=whole_len=%d,atrim=end_sample=%d[a%s]" % (
-            index, first / float(FPS), last / float(FPS), tempo + "," if tempo else "",
-            "volume=%.3f," % gain if gain != 1 else "", sound, envelope, samples, samples, index))
+        a_start = max(0.0, (first - ext_pre * speed) / float(FPS))
+        a_end = (last + ext_post * speed) / float(FPS)
+        env_item = {**item, "frames": frames, "seconds": source_frames / FPS,
+                    "offset": a_start, "rate": speed,
+                    **{key: min(item.get("_fade_frames", frames), item.get(key, 0))
+                       for key in ("fade_in", "fade_out")},
+                    "gain_points": [p for p in item.get("gain_points", []) if p["frame"] <= source_frames]}
+        if ext_pre:
+            env_item["_fade_from"] = item.get("_fade_from", 0) - ext_pre
+            env_item["_fade_frames"] = item.get("_fade_frames", frames)
+        envelope = sound_envelope_filter(env_item)
+        declick_parts = []
+        if xf_declick[index] and not item.get("fade_in"):
+            declick_parts.append("afade=t=in:st=0:d=0.005")
+        if index + 1 < len(items) and xf_declick[index + 1] and not item.get("fade_out"):
+            declick_parts.append("afade=t=out:st=%.5f:d=0.005" % max(0.0, a_frames / float(FPS) - 0.005))
+        declick_filter = ("," + ",".join(declick_parts)) if declick_parts else ""
+        chains.append("[%s:a]atrim=start=%.5f:end=%.5f,asetpts=PTS-STARTPTS,%s%s%s%s%s,apad=whole_len=%d,atrim=end_sample=%d[a%s]" % (
+            index, a_start, a_end, tempo + "," if tempo else "",
+            "volume=%.3f," % gain if gain != 1 else "", sound, envelope, declick_filter, samples, samples, index))
 
         overlap = cursor - item["start"]
         transition = item.get("transition")
@@ -3054,7 +3138,7 @@ def export_command(project, paths, out_path, width=None, height=None, scale=1.0,
             if gap > 0:
                 gap_segment("g%s" % index, gap)
                 join("g%sv" % index, "g%sa" % index)
-            join("v%s" % index, "a%s" % index)
+            join("v%s" % index, "a%s" % index, audio_xfade=xf_join[index])
         cursor = item["start"] + item_length(item)
 
     # Unrendered placements can also trail the last rendered picture. Keep the timeline clock
@@ -3129,6 +3213,133 @@ def export_command(project, paths, out_path, width=None, height=None, scale=1.0,
     return args + [out_path]
 
 
+def export_audio_command(project, paths, out_path="-", sound_paths=None, mono_f32=True):
+    """Fast audio-only ffmpeg mix of the timeline matching export_command()'s exact sound graph.
+
+    Used by Checks to measure the composed audio mix (gains, speeds, fades, audio_crossfade, track automation,
+    and extra sound lanes) in milliseconds without decoding or encoding video.
+    """
+    clips = {c["id"]: c for c in project.get("clips", [])}
+    items = sorted(
+        (i for i in project.get("timeline", []) if i.get("clip") in paths),
+        key=lambda i: i["start"],
+    )
+    if not items:
+        raise ValueError("there are no rendered clips on the timeline to export")
+
+    args = ["ffmpeg", "-y", "-v", "error"]
+    chains = []
+    sound = SOUND_FORMAT
+    audio = None
+    cursor = 0
+    step = 0
+
+    def gap_audio(label, frames):
+        seconds = frames / float(FPS)
+        chains.append("anullsrc=r=48000:cl=stereo:d=%.8f,atrim=end_sample=%d,%s[%sa]" % (
+            seconds, frames * (48000 // FPS), sound, label))
+
+    def join_audio(next_audio, audio_xfade=0):
+        nonlocal audio, step
+        if audio is None:
+            audio = next_audio
+            return
+        if audio_xfade > 0:
+            chains.append("[%s][%s]acrossfade=ns=%d:c1=qsin:c2=qsin[j%sa]" % (
+                audio, next_audio, audio_xfade * (48000 // FPS), step))
+        else:
+            chains.append("[%s][%s]concat=n=2:v=0:a=1[j%sa]" % (audio, next_audio, step))
+        audio = "j%sa" % step
+        step += 1
+
+    xf_pre, xf_post, xf_join, xf_declick = plan_audio_crossfades(project, items, clips)
+
+    for index, item in enumerate(items):
+        args += ["-i", paths[item["clip"]]]
+        speed = clean_speed(item.get("speed"))
+        first, last = int(item["in"]), int(item["out"])
+        tempo = tempo_chain(speed)
+        gain = clean_gain(item.get("gain"))
+        frames = item_length(item)
+        ext_pre, ext_post = xf_pre[index], xf_post[index]
+        a_frames = frames + ext_pre + ext_post
+        samples = a_frames * (48000 // FPS)
+        take = active_take(clips[item["clip"]]) or {}
+        source_frames = take.get("frames", last)
+        a_start = max(0.0, (first - ext_pre * speed) / float(FPS))
+        a_end = (last + ext_post * speed) / float(FPS)
+        env_item = {**item, "frames": frames, "seconds": source_frames / FPS,
+                    "offset": a_start, "rate": speed,
+                    **{key: min(item.get("_fade_frames", frames), item.get(key, 0))
+                       for key in ("fade_in", "fade_out")},
+                    "gain_points": [p for p in item.get("gain_points", []) if p["frame"] <= source_frames]}
+        if ext_pre:
+            env_item["_fade_from"] = item.get("_fade_from", 0) - ext_pre
+            env_item["_fade_frames"] = item.get("_fade_frames", frames)
+        envelope = sound_envelope_filter(env_item)
+        declick_parts = []
+        if xf_declick[index] and not item.get("fade_in"):
+            declick_parts.append("afade=t=in:st=0:d=0.005")
+        if index + 1 < len(items) and xf_declick[index + 1] and not item.get("fade_out"):
+            declick_parts.append("afade=t=out:st=%.5f:d=0.005" % max(0.0, a_frames / float(FPS) - 0.005))
+        declick_filter = ("," + ",".join(declick_parts)) if declick_parts else ""
+        chains.append("[%s:a]atrim=start=%.5f:end=%.5f,asetpts=PTS-STARTPTS,%s%s%s%s%s,apad=whole_len=%d,atrim=end_sample=%d[a%s]" % (
+            index, a_start, a_end, tempo + "," if tempo else "",
+            "volume=%.3f," % gain if gain != 1 else "", sound, envelope, declick_filter, samples, samples, index))
+
+        overlap = cursor - item["start"]
+        transition = item.get("transition")
+        if transition and overlap > 0 and audio is not None:
+            seconds = overlap / float(FPS)
+            chains.append("[%s][a%s]acrossfade=d=%.5f[x%sa]" % (audio, index, seconds, index))
+            audio = "x%sa" % index
+        else:
+            gap = item["start"] - cursor
+            if gap > 0:
+                gap_audio("g%s" % index, gap)
+                join_audio("g%sa" % index)
+            join_audio("a%s" % index, audio_xfade=xf_join[index])
+        cursor = item["start"] + item_length(item)
+
+    timeline_end = scene_end(project)
+    if timeline_end > cursor:
+        gap_audio("tail", timeline_end - cursor)
+        join_audio("taila")
+        cursor = timeline_end
+
+    picture_track = audio_track_filter(project, 0)
+    if picture_track:
+        chains.append("[%s]%s[track0]" % (audio, picture_track[1:]))
+        audio = "track0"
+
+    extra = []
+    for row in project.get("sounds") or []:
+        if row.get("id") not in (sound_paths or {}) or row.get("start", 0) >= cursor or not row.get("gain", 1.0):
+            continue
+        number = len(items) + len(extra)
+        args += ["-i", sound_paths[row["id"]]]
+        offset = float(row.get("offset") or 0.0)
+        delay = row.get("start", 0) * (48000 // FPS)
+        delay_arg = str(delay // 48) if delay % 48 == 0 else "%dS" % delay
+        chains.append("[%s:a]atrim=start=%.8f:end=%.8f,asetpts=PTS-STARTPTS,volume=%.3f,%s%s%s,adelay=%s:all=1[s%s]" % (
+            number, offset, offset + row["frames"] / float(FPS), float(row.get("gain", 1.0)), SOUND_FORMAT,
+            sound_envelope_filter(row), audio_track_filter(project, (row.get("lane") or 0) + 1, row.get("start", 0)),
+            delay_arg, number))
+        extra.append("s%s" % number)
+    if extra:
+        chains.append("[%s]asetnsamples=n=1024:p=0[cut_audio]" % audio)
+        chains.append("[cut_audio]%samix=inputs=%s:duration=first:dropout_transition=0:normalize=0[mix]" % (
+            "".join("[%s]" % label for label in extra), len(extra) + 1))
+        audio = "mix"
+
+    args += ["-filter_complex", ";".join(chains), "-map", "[%s]" % audio, "-vn"]
+    if mono_f32:
+        args += ["-ac", "1", "-ar", "48000", "-f", "f32le", out_path]
+    else:
+        args += ["-c:a", "pcm_s16le", out_path]
+    return args
+
+
 RATING_FRAMES = 180 * FPS        # the longest stretch of the cut one rating looks at
 RATINGS_KEPT = 40
 
@@ -3160,6 +3371,7 @@ def slice_project(project, first, last):
             new["_fade_frames"] = item.get("_fade_frames", item_length(item))
         if head:
             new.pop("transition", None)      # what it came in over is outside the range
+            new.pop("audio_crossfade", None)
         if new["out"] - new["in"] >= 1:
             items.append(new)
     out["timeline"] = items
@@ -3585,7 +3797,7 @@ CLIP_FIELDS = ("name", "action", "camera", "speaker", "dialogue", "sound", "musi
                "first", "last", "language", "track", "bin", "profile", "loras", "style_markers", "mid_guides", "sprite", "motion")
 TEXT_FIELDS = ("name", "action", "camera", "speaker", "dialogue", "sound", "music", "language")
 PROJECT_FIELDS = ("style", "format", "language", "profile", "loras", "patches", "hybrid", "realism", "checkpoints", "text_encoder", "text_projection", "text_conditioner",
-                  "vae", "audio_vae", "sizes")
+                  "vae", "audio_vae", "sizes", "audio_crossfade")
 # The model files set_project names, and their keys in the project's models. A projection only
 # applies to a 4B or 8B text encoder; one that does not fit it gives way to one that does.
 PROJECT_MODEL_FIELDS = {**PROJECT_ENCODERS, "text_projection": "projection", "text_conditioner": "conditioner"}
@@ -4191,8 +4403,14 @@ def set_transition(project, item_id, kind, frames=12):
 
 def update_item(project, item_id, fields, ripple=False):
     """Move or trim a timeline item. With ripple, later clips follow its new end."""
-    check_fields(fields, ("start", "in", "out", "speed", "transition", "gain", "crop", "fade_in", "fade_out", "gain_points"))
+    check_fields(fields, ("start", "in", "out", "speed", "transition", "gain", "crop", "fade_in", "fade_out", "gain_points", "audio_crossfade"))
     item = find_item(project, item_id)
+    if "audio_crossfade" in fields:
+        xf = clean_audio_crossfade(fields["audio_crossfade"], allow_none=True)
+        if xf is None:
+            item.pop("audio_crossfade", None)
+        else:
+            item["audio_crossfade"] = xf
     if "crop" in fields:
         crop = clean_crop(fields["crop"])
         if crop:
@@ -4860,6 +5078,13 @@ def set_project(project, fields):
                 project.pop("realism", None)
             else:
                 project["realism"] = clean_strength(value, REALISM_RANGE, "realism")
+            continue
+        if key == "audio_crossfade":
+            xf = clean_audio_crossfade(value)
+            if xf == 0:
+                project.pop("audio_crossfade", None)
+            else:
+                project["audio_crossfade"] = xf
             continue
         if not isinstance(value, str):
             raise ValueError("%s must be text" % key)
@@ -6292,6 +6517,8 @@ def describe(project):
             entry["crop"] = item["crop"]
         if item.get("transition"):
             entry["transition"] = item["transition"]
+        if item.get("audio_crossfade") is not None:
+            entry["audio_crossfade"] = item["audio_crossfade"]
         timeline.append(entry)
     gaps = []
     end = 0
@@ -6327,6 +6554,7 @@ def describe(project):
         "patches": [{"node": r["node"], "inputs": r.get("inputs") or {}, "on": r.get("on") is not False}
                     for r in project.get("patches") or [] if isinstance(r, dict) and isinstance(r.get("node"), str)],
         **({"hybrid": project["hybrid"]} if isinstance(project.get("hybrid"), dict) else {}),
+        **({"audio_crossfade": project["audio_crossfade"]} if project.get("audio_crossfade") else {}),
         "frames": scene_end(project), "length": timecode(scene_end(project)), "fps": FPS,
         "cast": [{"id": p["id"], "name": p["name"], "description": p.get("description", ""),
                   "picture": bool(p.get("file")), "pictures": len(member_pictures(p)), "voice": bool(p.get("voice")),

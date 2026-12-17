@@ -1223,19 +1223,22 @@ CUT_SCORES = {}
 async def cuts(request):
     """A score for every cut of the timeline: each place where one rendered clip ends on the frame the next begins.
 
-    The numbers come from the pictures alone (see cuts.py), so the same takes and the same trims give the same scores.
+    Picture cuts come from the frames on both sides (cuts.py), sound cuts from the composed timeline mix (listen.py),
+    and continuity flags systemic audio resets, fade dips, momentum breaks, and repeated framing resets across the cut.
     """
     data = read_project(request.match_info["name"])
     found, edges, inside, heard, arrivals, lips, places = await asyncio.gather(
         score_cuts(data), score_effect_cuts(data), score_inside(data), score_sound_inside(data), score_arrivals(data),
         score_lips(data), score_scene(data))
-    scored = [c["score"] for c in found + edges + inside + heard + arrivals + lips + places if c["score"] is not None]
+    continuity = await score_continuity(data, found)
+    scored = [c["score"] for c in found + edges + inside + heard + arrivals + lips + places + continuity if c["score"] is not None]
     scored += [c["sound"]["score"] for c in found if c.get("sound")]
     scored += [c["movement"]["score"] for c in found if c.get("movement") and c["movement"]["score"] is not None]
     scored += [c["parts"]["score"] for c in found if c.get("parts") and c["parts"]["score"] is not None]
     return web.json_response({"cuts": found, "effects": edges, "inside": inside, "sound_inside": heard, "arrivals": arrivals,
                               "lips": lips, "lips_missing": lipscore.missing(),
                               "scene": places, "scene_missing": scenescore.missing(), "scene_off": scenescore.broken(),
+                              "continuity": continuity,
                               "worst": min(scored) if scored else None, "revision": data.get("revision", 0)})
 
 
@@ -1381,10 +1384,87 @@ async def score_arrivals(data):
     return [row for row in await asyncio.gather(*[one(item) for item in store.ordered(data)]) if row]
 
 
+def _composed_audio_key(data, paths, sound_paths):
+    """Cache key capturing everything that affects the composed timeline audio mix."""
+    items_sig = []
+    for item in store.ordered(data):
+        path = paths.get(item["clip"])
+        if not path:
+            continue
+        items_sig.append((
+            item["id"], path, os.path.getmtime(path), item["start"], item["in"], item["out"],
+            store.clean_speed(item.get("speed")), store.clean_gain(item.get("gain")),
+            item.get("fade_in") or 0, item.get("fade_out") or 0,
+            tuple((p["frame"], p["gain"]) for p in item.get("gain_points") or []),
+            json.dumps(item.get("transition") or None, sort_keys=True),
+            store.resolved_audio_crossfade(data, item),
+        ))
+    sounds_sig = []
+    for row in data.get("sounds") or []:
+        path = sound_paths.get(row.get("id"))
+        if not path or not row.get("gain", 1.0):
+            continue
+        sounds_sig.append((
+            row["id"], path, os.path.getmtime(path), row.get("start", 0), row.get("frames", 0),
+            row.get("offset", 0.0), row.get("gain", 1.0), row.get("lane", 0),
+            row.get("fade_in") or 0, row.get("fade_out") or 0,
+            tuple((p["frame"], p["gain"]) for p in row.get("gain_points") or []),
+        ))
+    tracks_sig = json.dumps(data.get("audio_tracks") or {}, sort_keys=True)
+    return ("composed_audio", tuple(items_sig), tuple(sounds_sig), tracks_sig)
+
+
+def _score_composed_mix(data, paths, sound_paths, cut_frames):
+    """Render the timeline's composed audio stream in memory and score every cut frame on it."""
+    import numpy as np
+
+    args = store.export_audio_command(data, paths, "-", sound_paths=sound_paths, mono_f32=True)
+    got = subprocess.run(media.command(args), capture_output=True, check=True)
+    samples = np.frombuffer(got.stdout, dtype=np.float32).astype(np.float64)
+    if not len(samples):
+        return {}
+    scored = soundscore.score_composed_cuts(samples, cut_frames)
+    for row in scored.values():
+        row["composed"] = True
+    return scored
+
+
 async def score_cuts(data):
     """The score of every cut of a project's timeline, in order."""
     order = store.ordered(data)
     gate = asyncio.Semaphore(4)
+    pairs = [(a, b) for a, b in zip(order[:-1], order[1:]) if store.item_end(a) == b["start"]]
+
+    # Pre-score the composed audio mix once across all cuts so gains, speeds, fades, audio_crossfade,
+    # track automation, and extra sound lanes are heard exactly as exported.
+    composed_sound = {}
+    if pairs:
+        paths = {}
+        for clip in data.get("clips", []):
+            take = store.active_take(clip)
+            if not take:
+                continue
+            try:
+                p = output_path(take.get("subfolder"), take["file"])
+                if os.path.exists(p):
+                    paths[clip["id"]] = p
+            except web.HTTPException:
+                pass
+        sound_paths = {}
+        for row in data.get("sounds") or []:
+            try:
+                p = output_path(row.get("subfolder"), row["file"])
+                if os.path.exists(p):
+                    sound_paths[row["id"]] = p
+            except (KeyError, web.HTTPException):
+                pass
+        cut_frames = tuple(sorted({b["start"] for _, b in pairs}))
+        if paths and cut_frames:
+            try:
+                mix_key = _composed_audio_key(data, paths, sound_paths) + (cut_frames,)
+                composed_sound = await cached(SOUND_SCORES, mix_key, _score_composed_mix, data, paths, sound_paths, cut_frames)
+            except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, ImportError):
+                composed_sound = {}
 
     async def one(before, after):
         entry = {"before": before["id"], "after": after["id"], "at": after["start"]}
@@ -1400,12 +1480,15 @@ async def score_cuts(data):
                 while len(CUT_SCORES) > 2000:
                     CUT_SCORES.pop(next(iter(CUT_SCORES)))
             entry = dict(entry, **CUT_SCORES[key])
-            try:
-                # What the cut sounds like, beside what it looks like.
-                async with gate:
-                    entry["sound"] = await cached(SOUND_SCORES, ("cut",) + key, soundscore.score_cut, paths[0], before["out"], paths[1], after["in"], media.command)
-            except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
-                entry["sound"] = None
+            if after["start"] in composed_sound:
+                entry["sound"] = dict(composed_sound[after["start"]])
+            else:
+                try:
+                    # Fallback when composed audio could not run (e.g. a silent/video-only clip).
+                    async with gate:
+                        entry["sound"] = await cached(SOUND_SCORES, ("cut",) + key, soundscore.score_cut, paths[0], before["out"], paths[1], after["in"], media.command)
+                except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+                    entry["sound"] = None
             try:
                 # Whether the camera's move carries across it. Scored inside one shot; described at a new one.
                 async with gate:
@@ -1424,8 +1507,91 @@ async def score_cuts(data):
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, web.HTTPException) as error:
             return dict(entry, kind="unreadable", score=None, notes=[str(getattr(error, "text", None) or error)[:200]])
 
-    pairs = [(a, b) for a, b in zip(order[:-1], order[1:]) if store.item_end(a) == b["start"]]
     return await asyncio.gather(*[one(a, b) for a, b in pairs])
+
+
+def _border_vector_for_frame(path, frame):
+    pic = cutscore.window(path, frame, 1, media.command)[0]
+    return cutscore.border_signature(pic)
+
+
+async def score_continuity(data, cut_rows):
+    """Timeline-level audio and visual continuity checks across the whole cut."""
+    order = store.ordered(data)
+    total_frames = max(1, store.scene_end(data))
+    # Continuous audio bed coverage from audible extra sound lanes (item gain > 0 and lane not muted).
+    tracks = data.get("audio_tracks") or {}
+    bed_spans = [
+        (max(0, int(s.get("start", 0))), min(total_frames, int(s.get("start", 0)) + int(s.get("frames", 0))))
+        for s in (data.get("sounds") or [])
+        if float(s.get("gain", 1.0) or 0.0) > 0 and int(s.get("frames", 0)) > 0
+        and float((tracks.get(str((s.get("lane") or 0) + 1)) or {}).get("gain", 1.0)) > 0
+    ]
+    covered = sum(b - a for a, b in store.merge_ranges(bed_spans))
+    bed_coverage = covered / float(total_frames)
+    edge_fades = sum(
+        1 for a, b in zip(order[:-1], order[1:])
+        if store.item_end(a) == b["start"] and not b.get("transition")
+        and ((a.get("fade_out") or 0) > 0 or (b.get("fade_in") or 0) > 0)
+    )
+    findings = soundscore.summarize_audio_continuity(cut_rows, bed_coverage=bed_coverage, edge_fades=edge_fades)
+
+    # Visual continuity metadata + cached representative border signatures.
+    clips = {c["id"]: c for c in data.get("clips", [])}
+    items_meta = []
+    bg_vectors = []
+    cast_counts = {}
+    gate = asyncio.Semaphore(4)
+
+    async def sample_bg(item, clip, path):
+        rep = int(item["in"]) + max(0, (int(item["out"]) - int(item["in"])) // 5)
+        try:
+            async with gate:
+                vec = await cached(CUT_SCORES, ("bgvec", path, os.path.getmtime(path), rep), _border_vector_for_frame, path, rep)
+            return (item["id"], clip.get("name", ""), item["start"], vec)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+            return None
+
+    bg_tasks = []
+    for item in order:
+        clip = clips.get(item["clip"]) or {}
+        take = store.active_take(clip)
+        if not take:
+            continue
+        linked = bool(clip.get("link"))
+        anchored = bool(clip.get("first") or clip.get("last"))
+        items_meta.append({
+            "id": item["id"], "name": clip.get("name", ""), "start": item["start"],
+            "length": store.item_length(item), "linked": linked, "anchored": anchored,
+        })
+        if not linked:
+            for cid in clip.get("cast") or []:
+                slot = cast_counts.setdefault(cid, {"count": 0, "first_at": item["start"]})
+                slot["count"] += 1
+        try:
+            path = output_path(take.get("subfolder"), take["file"])
+            if os.path.exists(path):
+                bg_tasks.append(sample_bg(item, clip, path))
+        except web.HTTPException:
+            pass
+
+    if bg_tasks:
+        bg_vectors = [row for row in await asyncio.gather(*bg_tasks) if row is not None]
+
+    cast_reuse = []
+    for person in data.get("cast") or []:
+        info = cast_counts.get(person["id"])
+        if not info:
+            continue
+        cast_reuse.append({
+            "name": person.get("name") or person["id"],
+            "pictures": len(store.member_pictures(person)),
+            "unlinked_clips": info["count"],
+            "first_at": info["first_at"],
+        })
+
+    findings += cutscore.summarize_visual_continuity(cut_rows, items_meta, bg_vectors=bg_vectors, cast_reuse=cast_reuse)
+    return findings
 
 
 def shown_at(data, frame, skip=None):
@@ -1869,9 +2035,10 @@ async def rate(request):
             os.remove(target)
     rows = result["rows"]
     if body.get("rubric") is None:
-        # The model sees about one frame a second, too few to notice a jump cut. The editor measures every cut from
-        # the frames on both sides, so that row comes from the measurement, not from the model.
-        inside = [c for c in await score_cuts(data) if first < c["at"] < last and c["score"] is not None]
+        # The model sees about one frame a second, too few to notice a jump cut or a 80 ms audio dip.
+        # The editor measures both directly from the cut frames and composed mix.
+        scored_cuts = await score_cuts(data)
+        inside = [c for c in scored_cuts if first < c["at"] < last and c["score"] is not None]
         if inside:
             worst = min(inside, key=lambda c: c["score"])
             why = "; ".join(worst.get("notes") or []) or worst["kind"]
@@ -1879,6 +2046,15 @@ async def rate(request):
                             "part": round(worst["score"] / 100.0, 4), "confidence": None,
                             "level": "Measured by the editor: the worst of %s cut%s scores %s of 100 (%s)" % (
                                 len(inside), "" if len(inside) == 1 else "s", worst["score"], why)}]
+        heard = [c for c in scored_cuts if first < c["at"] < last and isinstance(c.get("sound"), dict) and c["sound"].get("score") is not None]
+        if heard:
+            worst_s = min(heard, key=lambda c: c["sound"]["score"])
+            srow = worst_s["sound"]
+            why_s = "; ".join(srow.get("notes") or []) or srow["kind"]
+            rows = rows + [{"key": "audio_cuts", "title": "Smooth audio cuts", "measured": True, "score": round(srow["score"] / 25.0, 1), "of": 4,
+                            "part": round(srow["score"] / 100.0, 4), "confidence": None,
+                            "level": "Measured from the composed mix: the worst of %s cut%s scores %s of 100 (%s)" % (
+                                len(heard), "" if len(heard) == 1 else "s", srow["score"], why_s)}]
     rating = {"from": first, "to": last, "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "resolution": body.get("resolution") or "low",
               "rows": rows, "tokens": result["tokens"]}
     async with lock(name):

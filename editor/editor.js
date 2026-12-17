@@ -7631,6 +7631,49 @@ function timelineControls(item) {
   const unit = document.createElement("span");
   unit.textContent = "frames";
   row.append(name, kind, length, unit);
+
+  const axf = document.createElement("div");
+  axf.className = "speeds transition";
+  axf.title = "Equal-power audio crossfade in frames across a hard video cut (uses clip handles without moving the visual cut). Empty inherits the project default.";
+  const axfName = document.createElement("span");
+  axfName.textContent = "Audio crossfade";
+  const axfVal = document.createElement("input");
+  axfVal.type = "number";
+  axfVal.min = "0";
+  axfVal.max = "24";
+  axfVal.step = "1";
+  axfVal.placeholder = String(state.project?.audio_crossfade || 0);
+  axfVal.value = item.audio_crossfade === undefined || item.audio_crossfade === null ? "" : String(item.audio_crossfade);
+  axfVal.setAttribute("aria-label", "Audio crossfade in frames");
+  axfVal.addEventListener("change", () => {
+    checkpoint();
+    const raw = axfVal.value.trim();
+    if (raw === "") delete item.audio_crossfade;
+    else item.audio_crossfade = Math.max(0, Math.min(24, Math.round(Number(raw) || 0)));
+    save();
+    refreshCutScores();
+    renderTimeline();
+  });
+  const axfUnit = document.createElement("span");
+  axfUnit.textContent = "frames";
+  const axfProj = document.createElement("button");
+  axfProj.type = "button";
+  axfProj.className = "quiet";
+  axfProj.textContent = "All cuts";
+  axfProj.title = "Set this audio crossfade as the project default for all hard cuts";
+  axfProj.addEventListener("click", () => {
+    checkpoint();
+    const frames = Math.max(0, Math.min(24, Math.round(Number(axfVal.value.trim() || state.project?.audio_crossfade || 4) || 0)));
+    if (frames) state.project.audio_crossfade = frames;
+    else delete state.project.audio_crossfade;
+    delete item.audio_crossfade;
+    save();
+    refreshCutScores();
+    renderInspector();
+    renderTimeline();
+  });
+  axf.append(axfName, axfVal, axfUnit, axfProj);
+
   const volume = document.createElement("div");
   volume.className = "clip-volume";
   const volumeTitle = document.createElement("span");
@@ -7647,7 +7690,7 @@ function timelineControls(item) {
   crop.textContent = "Crop and reframe";
   crop.disabled = !activeTake(clipOf(item.clip));
   crop.addEventListener("click", () => openPlacementCrop(item));
-  box.append(speeds, row, volume, crop);
+  box.append(speeds, row, axf, volume, crop);
   const use = takeUse(item);
   if (use) box.append(use);
   return [box];
@@ -10247,8 +10290,9 @@ const cutScores = new Map();
 let cutsAsked = "";
 let cutsTimer = null;
 
-// What else the server's cut scores hold: the cuts into and out of VFX clips, and takes that change picture inside.
-const cutExtras = { effects: [], inside: [], soundInside: [], arrivals: [], lips: [], scene: [] };
+// What else the server's cut scores hold: the cuts into and out of VFX clips, takes that change picture inside,
+// and timeline-level audio/visual continuity findings.
+const cutExtras = { effects: [], inside: [], soundInside: [], arrivals: [], lips: [], scene: [], continuity: [] };
 
 function cutMark(frame, score, title, act) {
   const mark = document.createElement("button");
@@ -10278,7 +10322,7 @@ function findings() {
   // What a cut sounds like, how the camera's move carries across it, and what stops or starts moving inside the frame.
   // Each is scored by itself (see listen.py and cuts.py), so a cut that looks clean can still be listed here.
   const beside = [
-    ["sound", (row) => ({ "level jump": "Sound jumps", dropout: "Sound drops out", "new sound": "Sound changes" }[row.kind] || "Sound")],
+    ["sound", (row) => ({ "level jump": "Sound jumps", dropout: "Sound drops out", dip: "Sound dips", "new sound": "Sound changes" }[row.kind] || "Sound")],
     ["movement", () => "Camera move breaks"],
     ["parts", () => "Movement breaks"],
   ];
@@ -10377,6 +10421,24 @@ function findings() {
         detail: Math.round(fine.part * 100) + "% of the cut's detail" + (row.take.quality === "draft" ? ", a draft among finals" : ""),
         act: jumpTo(row.item, row.item.start) });
     }
+  }
+  for (const row of (checked() ? cutExtras.continuity || [] : [])) {
+    const meta = {
+      audio_dips: { badge: "Audio", title: "Sound dips between clips" },
+      audio_resets: { badge: "Audio", title: "Audio resets across cuts" },
+      momentum_breaks: { badge: "Continuity", title: "Motion breaks across cuts" },
+      framing_resets: { badge: "Framing", title: "Clips reset to same framing" },
+      fragmented_cut: { badge: "Continuity", title: "Disconnected independent clips" },
+    }[row.kind] || { badge: "Continuity", title: row.kind };
+    const detailParts = [...(row.notes || [])];
+    if (row.fix) detailParts.push(row.fix);
+    const frame = Number.isFinite(row.at) ? row.at : 0;
+    found.push({
+      sev: row.sev === "bad" || (row.score !== null && row.score < CUT_BAD) ? "bad" : "warn",
+      badge: meta.badge, word: true, frame, title: meta.title,
+      detail: detailParts.join(". "),
+      act: () => { seek(frame); renderAll(); },
+    });
   }
   for (const rating of state.project.ratings || []) {
     const mean = ratingMean(rating);
@@ -10504,9 +10566,15 @@ function touchingCuts() {
 
 function refreshCutScores() {
   const wanted = touchingCuts();
-  // Asked again whenever a cut, a shown take or a VFX clip changes: the answer covers all three.
+  // Asked again whenever a cut, a shown take, a VFX clip, or the timeline audio mix changes.
+  const audioSig = [
+    state.project.audio_crossfade || 0,
+    ...(state.project.timeline || []).map((i) => [i.id, i.speed || 1, i.gain ?? 1, i.fade_in || 0, i.fade_out || 0, i.audio_crossfade ?? "", i.transition?.type || "", i.transition?.frames || 0].join(":")),
+    ...(state.project.sounds || []).map((s) => [s.id, s.start, s.frames, s.offset || 0, s.gain ?? 1, s.lane || 0, s.fade_in || 0, s.fade_out || 0].join(":")),
+    JSON.stringify(state.project.audio_tracks || {}),
+  ].join(";");
   const signature = state.folder + "/" + wanted.map((c) => c.key).join(",") + "/" + shownTakes().map((c) => c.key).join(",") + "/"
-    + (state.project.effects || []).map((e) => [e.id, activeTake(e)?.id, e.start, e.frames].join("|")).join(",");
+    + (state.project.effects || []).map((e) => [e.id, activeTake(e)?.id, e.start, e.frames].join("|")).join(",") + "/" + audioSig;
   if (signature === cutsAsked) return;
   clearTimeout(cutsTimer);
   // Wait until the project is saved and still: the server scores what it has on disk.
@@ -10528,6 +10596,7 @@ function refreshCutScores() {
       cutExtras.arrivals = reply.arrivals || [];
       cutExtras.lips = reply.lips || [];
       cutExtras.scene = reply.scene || [];
+      cutExtras.continuity = reply.continuity || [];
       checksFor = folder;
       renderTimeline();
     } catch (_) {

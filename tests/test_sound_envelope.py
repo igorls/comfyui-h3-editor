@@ -102,3 +102,69 @@ class SoundEnvelopeTest(unittest.TestCase):
             with self.subTest(at=at):
                 self.assertAlmostEqual(level(full, 12 + at), gain * 1.5, delta=0.035)
                 self.assertAlmostEqual(level(part, 12 + at - 16), level(full, 12 + at), delta=0.025)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required for audio export")
+    def test_hard_cut_audio_crossfade_eliminates_dip_and_preserves_exact_duration(self):
+        import numpy as np
+        from h3_editor import listen
+
+        data = project.new_project("crossfade test")
+        c1, i1 = project.add_clip(data, {"action": "Shot A."})
+        c2, i2 = project.add_clip(data, {"action": "Shot B."})
+        for clip, item in ((c1, i1), (c2, i2)):
+            project.accept_take(data, clip["id"], {"id": "t", "frames": 96, "file": clip["id"] + ".mp4", "quality": "draft"})
+        # Trim both clips so each has generous head & tail handles (48 timeline frames each, touching at frame 48).
+        project.update_item(data, i1["id"], {"in": 12, "out": 60, "fade_out": 3}, ripple=True)
+        project.update_item(data, i2["id"], {"in": 24, "out": 72, "fade_in": 3}, ripple=True)
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            v1, v2 = os.fspath(path / "c1.mp4"), os.fspath(path / "c2.mp4")
+            ffmpeg("-f", "lavfi", "-i", "color=red:s=64x64:r=24:d=4", "-f", "lavfi",
+                   "-i", "anoisesrc=d=4:r=48000:a=0.25:seed=1", "-t", "4", "-c:v", "libx264", "-c:a", "aac", v1)
+            ffmpeg("-f", "lavfi", "-i", "color=blue:s=64x64:r=24:d=4", "-f", "lavfi",
+                   "-i", "anoisesrc=d=4:r=48000:a=0.25:seed=2", "-t", "4", "-c:v", "libx264", "-c:a", "aac", v2)
+            paths = {c1["id"]: v1, c2["id"]: v2}
+
+            # 1) With edge fade_out + fade_in and no audio_crossfade: composed audio shows a clear V-notch dip!
+            raw_dip = subprocess.run(project.export_audio_command(data, paths, "-"), check=True, capture_output=True, timeout=30).stdout
+            samples_dip = np.frombuffer(raw_dip, dtype=np.float32).astype(np.float64)
+            self.assertEqual(len(samples_dip), 96 * 2000)
+            scored_dip = listen.score_composed_cuts(samples_dip, [48])[48]
+            self.assertGreaterEqual(scored_dip["dip"], listen.DIP_MIN)
+            self.assertEqual(scored_dip["kind"], "dip")
+
+            # 2) Remove edge fades and enable project audio_crossfade=6: dip vanishes, video stays hard cut, duration stays exact!
+            project.set_project(data, {"audio_crossfade": 6})
+            project.update_item(data, i1["id"], {"fade_out": 0})
+            project.update_item(data, i2["id"], {"fade_in": 0})
+            self.assertEqual(project.describe(data)["audio_crossfade"], 6)
+
+            raw_xf = subprocess.run(project.export_audio_command(data, paths, "-"), check=True, capture_output=True, timeout=30).stdout
+            samples_xf = np.frombuffer(raw_xf, dtype=np.float32).astype(np.float64)
+            self.assertEqual(len(samples_xf), 96 * 2000)
+            scored_xf = listen.score_composed_cuts(samples_xf, [48])[48]
+            self.assertLess(scored_xf["dip"], 2.0)
+            self.assertEqual(scored_xf["kind"], "continuous")
+            self.assertGreaterEqual(scored_xf["score"], 90)
+
+            # Full video+audio export also keeps exact 96 frames and uses hard video concat + audio acrossfade.
+            out_mp4 = os.fspath(path / "out.mp4")
+            cmd = project.export_command(data, paths, out_mp4, width=64, height=64)
+            flt = cmd[cmd.index("-filter_complex") + 1]
+            self.assertIn("acrossfade=ns=12000:c1=qsin:c2=qsin", flt)
+            self.assertNotIn("xfade=", flt)
+            subprocess.run(cmd, check=True, timeout=30)
+            # Video stays exact 96 frames; AAC container padding is within one 1024-sample frame of 96 * 2000.
+            from h3_editor import cuts
+            self.assertEqual(len(cuts.whole(out_mp4)), 96)
+            mp4_wave = listen.wave(out_mp4, 0, 10)
+            self.assertLessEqual(abs(len(mp4_wave) - 96 * 2000), 1024)
+            self.assertLess(listen.score_composed_cuts(mp4_wave, [48])[48]["dip"], 2.0)
+
+            # Validation rejects invalid crossfade counts.
+            for bad in (-1, 25, 1.5, True):
+                with self.assertRaises(ValueError):
+                    project.set_project(data, {"audio_crossfade": bad})
+                with self.assertRaises(ValueError):
+                    project.update_item(data, i2["id"], {"audio_crossfade": bad})

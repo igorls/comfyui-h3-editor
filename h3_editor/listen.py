@@ -46,6 +46,8 @@ FRAME = 2048        # samples per spectrum
 SILENCE = -65.0     # LUFS under which there is nothing to hear
 ALLOWED = 3.0       # LU a level may step at a cut before the ear takes it for a cut
 COLOUR = 6.0        # dB of change in the spectrum's shape that makes it another sound
+DIP_NOTCH = 0.04    # seconds on each side of a cut checked for a fade-to-zero silence valley (80 ms total)
+DIP_MIN = 6.0       # dB drop inside the notch below surrounding audio that reads as an audible dip/pump
 SHORT_STRETCH = 0.05  # seconds of the stretches a chop is looked for between
 CHOP = 20.0         # LU a sound falls by, from one such stretch to the next but one, when it is cut off
 STAYS = 0.3         # seconds it then stays down: a gap between two words is shorter
@@ -142,8 +144,18 @@ def measure(before, after):
         moves += [abs(y - x) for x, y in zip(heard[:-1], heard[1:]) if max(x, y) > SILENCE]
     usual = float(np.median(moves)) if moves else 0.0
     colour = float(np.sqrt(np.mean((shape(a) - shape(b)) ** 2))) if len(a) and len(b) and min(levels) > SILENCE else 0.0
+    # Detect fade-to-zero V-notch silence valleys straddling the cut (e.g. clip fade_out + fade_in on a hard cut).
+    dip = 0.0
+    notch_n = int(DIP_NOTCH * RATE)
+    inner_n = int(0.05 * RATE)
+    outer_n = int(0.30 * RATE)
+    if min(levels) > SILENCE and len(before) >= outer_n and len(after) >= outer_n:
+        notch = loudness(np.concatenate([before[-notch_n:], after[:notch_n]]))
+        around = 0.5 * (loudness(before[-outer_n:-inner_n]) + loudness(after[inner_n:outer_n]))
+        if around > SILENCE + 10.0:
+            dip = max(0.0, around - notch)
     return {"before": levels[0], "after": levels[1], "step": levels[1] - levels[0], "usual": usual, "colour": colour,
-            "click": click(a, b)}
+            "click": click(a, b), "dip": dip}
 
 
 def judge(m):
@@ -165,10 +177,109 @@ def judge(m):
         notes.append("another sound after the cut")
     else:
         kind, score = "continuous", 100 - 10 * step / allowed
+    dip = float(m.get("dip") or 0.0)
+    if not any(quiet) and dip >= DIP_MIN:
+        score = min(score, 78.0 - 4.0 * (dip - DIP_MIN))
+        if kind == "continuous":
+            kind = "dip"
+        notes.append("sound dips %d dB at the cut (fade gap)" % round(dip))
     if m["click"] is not None and m["click"] > 5:
         score -= min(20.0, 2 * (m["click"] - 5))
         notes.append("the wave steps at the cut: a click")
     return {"kind": kind, "score": round(max(0.0, min(100.0, score))), "notes": notes}
+
+
+def score_composed_cuts(samples, cut_frames):
+    """Score every cut frame directly on the composed timeline audio wave (48 kHz mono float64).
+
+    Reflects clip gain, speed, fades, audio_crossfade, track automation, and extra sound lanes.
+    """
+    ctx = int(CONTEXT * RATE)
+    total = len(samples)
+    out = {}
+    for frame in cut_frames:
+        s = max(0, min(total, int(round((frame / float(FPS)) * RATE))))
+        before = samples[max(0, s - ctx):s]
+        after = samples[s:min(total, s + ctx)]
+        m = measure(before, after)
+        out[frame] = dict(judge(m), **rounded(m))
+    return out
+
+
+def summarize_audio_continuity(cut_rows, *, bed_coverage=0.0, edge_fades=0):
+    """Timeline-level audio cohesion findings across all touching cuts.
+
+    Flags two systemic multi-clip defects that per-cut scores hide:
+      audio_dips    repeated fade-to-zero silence valleys straddling hard cuts
+      audio_resets  repeated loudness/timbre resets across cuts with no continuous bed underneath
+    """
+    heard_rows = [c for c in cut_rows if isinstance(c.get("sound"), dict) and c["sound"].get("kind") != "silent"]
+    total = len(heard_rows)
+    if total < 2:
+        return []
+    findings = []
+
+    dip_rows = [c for c in heard_rows if float(c["sound"].get("dip") or 0.0) >= DIP_MIN]
+    if len(dip_rows) >= 2 and (len(dip_rows) / float(total)) >= 0.25:
+        max_dip = max(float(c["sound"]["dip"]) for c in dip_rows)
+        ratio = len(dip_rows) / float(total)
+        score = round(max(10.0, min(58.0, 64.0 - 40.0 * ratio - max(0.0, max_dip - 10.0))))
+        fix = (
+            "Remove edge fade_in/fade_out on touching clips and enable project audio_crossfade (4-6 frames) instead."
+            if edge_fades >= 2
+            else "Enable project audio_crossfade (4-6 frames) so audio overlaps smoothly across hard cuts."
+        )
+        findings.append({
+            "kind": "audio_dips",
+            "sev": "bad",
+            "score": score,
+            "at": dip_rows[0]["at"],
+            "cuts": [c["at"] for c in dip_rows],
+            "notes": ["%d of %d cuts dip into silence between clips (up to %d dB)" % (len(dip_rows), total, round(max_dip))],
+            "fix": fix,
+        })
+
+    if total >= 3:
+        reset_rows = [
+            c for c in heard_rows
+            if c["sound"].get("kind") in ("level jump", "new sound", "dropout", "dip")
+            or float(c["sound"].get("colour") or 0.0) >= COLOUR
+            or abs(float(c["sound"].get("step") or 0.0)) >= 4.0
+        ]
+        ratio = len(reset_rows) / float(total)
+        mean_colour = float(np.mean([float(c["sound"].get("colour") or 0.0) for c in heard_rows]))
+        severe_rows = [
+            c for c in heard_rows
+            if (c["sound"].get("score") is not None and c["sound"]["score"] < 65)
+            or abs(float(c["sound"].get("step") or 0.0)) >= 6.0
+        ]
+        if bed_coverage < 0.5 and ratio >= 0.4:
+            score = round(max(15.0, min(58.0, 66.0 - 42.0 * ratio - max(0.0, mean_colour - 4.0) * 3.0)))
+            findings.append({
+                "kind": "audio_resets",
+                "sev": "bad" if score < 40 else "warn",
+                "score": score,
+                "at": reset_rows[0]["at"],
+                "cuts": [c["at"] for c in reset_rows],
+                "notes": [
+                    "Audio resets across %d of %d cuts (level jumps, timbre shifts, or dips) with no continuous music or ambience bed underneath"
+                    % (len(reset_rows), total)
+                ],
+                "fix": "Enable project audio_crossfade (4-6 frames), balance clip volumes, and add a continuous ambience or music track on a sound lane.",
+            })
+        elif bed_coverage >= 0.5 and (len(severe_rows) / float(total)) >= 0.45:
+            ratio_sev = len(severe_rows) / float(total)
+            score = round(max(30.0, min(65.0, 74.0 - 40.0 * ratio_sev)))
+            findings.append({
+                "kind": "audio_resets",
+                "sev": "warn",
+                "score": score,
+                "at": severe_rows[0]["at"],
+                "cuts": [c["at"] for c in severe_rows],
+                "notes": ["%d of %d cuts still jump sharply in loudness across the mix" % (len(severe_rows), total)],
+                "fix": "Balance clip volumes (gain) and enable audio_crossfade (4-6 frames) across hard cuts.",
+            })
+    return findings
 
 
 def rounded(m):

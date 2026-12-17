@@ -42,6 +42,12 @@ RUBRIC = [
     {"key": "motion", "title": "Natural movement",
      "instructions": "Watch how people and objects move: faces, hands, hair, anything that changes shape.",
      "levels": ["Something warps, melts, flickers or moves in a way real footage would not", "Everything moves as real footage would"]},
+    {"key": "audio_flow", "title": "Audio continuity",
+     "instructions": "Listen to the audio across the whole video, especially across edits. Does the soundscape, room tone, music and loudness flow smoothly from shot to shot, or does the audio abruptly reset, dip into silence, or sound like disconnected clips glued together?",
+     "levels": ["Audio abruptly resets, dips, or sounds like disconnected clips glued together", "Audio flows smoothly and cohesively across the whole video"]},
+    {"key": "continuity", "title": "Shot-to-shot continuity",
+     "instructions": "Watch how the shots connect into one coherent scene. Do camera angles, character positions, lighting and action carry logically from one cut to the next, or do they feel like separate disconnected clips glued together?",
+     "levels": ["Feels like separate disconnected clips glued together with weak continuity", "Shots flow together as one coherent, continuous scene"]},
     {"key": "attention", "title": "Holds attention",
      "instructions": "Rate how well the video holds a viewer's attention: variety of pictures, pacing, and whether something changes "
                      "often enough to stay interesting.",

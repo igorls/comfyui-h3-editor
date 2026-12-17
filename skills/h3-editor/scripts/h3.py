@@ -104,6 +104,8 @@ def text_summary(s):
     lines = ["%s  revision %s  %s  %s  %s (%s frames at %s fps)" % (
         s["name"], s["revision"], s.get("format", "16:9"), s.get("language", "English"), s["length"], s["frames"], s["fps"])]
     lines.append("Style: " + (s.get("style") or "none"))
+    if s.get("audio_crossfade"):
+        lines.append("Audio crossfade: %d frames (project default on hard cuts)" % s["audio_crossfade"])
     if s["cast"]:
         lines.append("Cast:")
         for p in s["cast"]:
@@ -123,6 +125,8 @@ def text_summary(s):
             extra.append("speed %s" % t["speed"])
         if t.get("transition"):
             extra.append("%s %s frames" % (t["transition"]["type"], t["transition"]["frames"]))
+        if t.get("audio_crossfade") is not None:
+            extra.append("audio_crossfade %s frames" % t["audio_crossfade"])
         lines.append("  %s  frames %4s-%-4s  item %-10s clip %-10s %-22s %-14s in %s out %s%s" % (
             t["at"], t["start"], t["end"], t["item"], t["clip"], t["name"][:22], clip.get("state", "?"),
             t["in"], t["out"], ("  " + ", ".join(extra)) if extra else ""))
@@ -331,6 +335,9 @@ def main():
             for row in found.get("arrivals") or []:
                 if row["kind"] != "arrives":
                     print("%4s  %-14s at frame %-6d %s  %s" % (row["score"], "arrival", row["at"], row["item"], "; ".join(row["notes"])))
+            for row in found.get("continuity") or []:
+                fix = (" | Fix: " + row["fix"]) if row.get("fix") else ""
+                print("%4s  %-14s at frame %-6d %s%s" % (row["score"], "cont: " + row["kind"], row.get("at", 0), "; ".join(row.get("notes") or []), fix))
             print("worst: %s" % found["worst"])
     elif c == "detail":
         found = api("GET", project_path(args.project) + "/detail")

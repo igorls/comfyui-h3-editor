@@ -50,6 +50,8 @@ class RubricTest(unittest.TestCase):
             self.assertEqual(asked[row["key"]]["type"], "score")
             self.assertEqual(asked[row["key"]]["criteria"], row["levels"])
             self.assertTrue(2 <= len(row["levels"]) <= 10)
+        self.assertIn("audio_flow", asked)
+        self.assertIn("continuity", asked)
 
     def test_a_reply_reads_as_a_level_a_part_and_a_confidence(self):
         rubric = judge.clean_rubric([
