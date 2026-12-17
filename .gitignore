@@ -3,3 +3,6 @@ __pycache__/
 .DS_Store
 .codex-attachments/
 .playwright-mcp/
+uv.lock
+cloud/
+tools/bench_extend_drift.py
