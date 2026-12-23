@@ -36,7 +36,7 @@ Write shots, render picture and synchronized sound on your own GPU, and cut them
 
 ### Models, AI writer & agents
 
-- **Flexible models** — 13 built-in H3 profiles (HyperFlow Flash, MiniMax H3, Turbo, PRISM, Sulphur 3, TriPRISM, and more), Hybrid block swap, custom checkpoints, LoRAs, and model patches. ([Models](docs/models.md))
+- **Flexible models** — 15 built-in H3 profiles (HyperFlow Flash, MiniMax H3, Turbo, Singularity v2/v3, PRISM/PRISM v3, Sulphur 3, TriPRISM, and more), Hybrid block swap, custom checkpoints, LoRAs, and model patches. ([Models](docs/models.md))
 - **Vision AI writer** — draft or rewrite shots from your cast and reference images via local ComfyUI, OpenAI-compatible, Anthropic, Gemini, or Ollama models.
 - **Agent-ready API** — automate the entire editor over HTTP with the included skill and zero-dependency Python client. ([Agent skill](skills/h3-editor/SKILL.md))
 
@@ -93,7 +93,7 @@ Open **H3 Editor** from the ComfyUI sidebar. On a fresh install, **Get the model
 - `models/loras/MMH3-Realism-V2.safetensors` *(71 MB)* — natural skin in finals; requires Civitai sign-in ([Civitai 3041489](https://civitai.com/models/3041489))
 - `models/vae_approx/taeh3.safetensors` *(23 MB)* — moving live preview ([OzzyGT/taeh3](https://huggingface.co/OzzyGT/taeh3))
 
-Other precisions, GGUFs, and all 13 built-in checkpoint profiles are documented in [docs/models.md](docs/models.md).
+Other precisions, GGUFs, and all 15 built-in checkpoint profiles are documented in [docs/models.md](docs/models.md).
 
 </details>
 

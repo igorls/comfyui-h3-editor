@@ -304,6 +304,19 @@ PROFILES = {
         "unet": ["Minimax-h3_Singularity_ref2va_v2_pruned_int8.safetensors"],
         "steps": {"draft": 10, "final": 20}, "sampler": "res_multistep", "refine_from": 17,
     },
+    "singularity_v3": {
+        "title": "Singularity v3",
+        "hint": "Hybrid H3 fine-tune (ref2va blocks 0-24 + fl2va blocks 25-49) with HDR baked in, ref2va only. "
+                "Stronger lighting, combat/action, and blurry-reference recovery than v2. 10 steps for drafts, 20 for finals.",
+        "unet": [
+            "Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors",
+            "Minimax-h3_Singularity_ref2va_v3_int8.safetensors",
+            "Minimax-h3_Singularity_ref2va_v3_pruned_bf16.safetensors",
+            "Minimax-h3_Singularity_ref2va_v3_bf16.safetensors",
+            "Minimax-h3_Singularity_ref2va_v3*",
+        ],
+        "steps": {"draft": 10, "final": 20}, "sampler": "res_multistep", "refine_from": 17, "realism": 0.5,
+    },
     "dasiwa": {
         "title": "DaSiWa Hybrid v4",
         "hint": "A community H3 checkpoint, ref2va only. 20 steps, about twice as slow.",
@@ -337,6 +350,20 @@ PROFILES = {
         "unet": ["PRISM_DMAD_PDMD_int8.safetensors", "PRISM_DMAD_PDMD*"],
         "steps": {"draft": 6, "final": 8}, "sampler": "euler", "scheduler": "beta57", "refine_sigmas": REFINE_TAIL,
         "realism": 0.5,
+    },
+    "prism_v3": {
+        "title": "PRISM v3 TurboFusion (Singularity v3 x 10Eros Max)",
+        "hint": "PRISM merge of Singularity v3 and 10Eros Max with 8-step LightX2V Turbo-Fusion built in, ref2va only. "
+                "Crisp textures, strong cast lock, speech, and blurry-reference recovery. 6 steps for drafts, 8 for finals.",
+        "unet": [
+            "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors",
+            "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_bf16.safetensors",
+            "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s*",
+        ],
+        # Bakes LightX2V Turbo-Fusion 8-step (without Realism Slider baked in): single-step 0.632 refine tail
+        # avoids LightX2V's low-sigma 16-px token dot grid and runs ~3x faster than 3-step refine; Realism 1.0
+        # gives crisp skin/fabric detail without contrast burn.
+        "steps": {"draft": 6, "final": 8}, "sampler": "euler", "refine_sigmas": "0.632, 0.0", "realism": 1.0,
     },
     "sulphur3": {
         "title": "Sulphur 3",
@@ -2719,10 +2746,25 @@ def without_nodes(graph, missing):
     return out
 
 
+def _sharp_size(graph):
+    """Target [width, height] of a Sharp final graph, or None when the graph is not Sharp."""
+    node = graph.get("35")
+    if isinstance(node, dict):
+        inputs = node.get("inputs") or {}
+        w, h = inputs.get("width"), inputs.get("height")
+        if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+            return [w, h]
+    if "36" in graph:
+        s = graph["36"]["inputs"]
+        return [s["width"], s["height"]]
+    return None
+
+
 def add_sharp(graph, size, available=None, *, detail=SHARP_DETAIL):
     """Enlarge the decoded picture two times with a video upscaler, then scale it down to the final's size.
 
     The picture is sampled once, at H3's own size. The sound is untouched.
+    H3VSRDecode streams frames directly to the target size so host RAM holds one target buffer.
     """
     _, files = pick_upscaler(SHARP_UPSCALER, available)
     width, height = size
@@ -2734,11 +2776,11 @@ def add_sharp(graph, size, available=None, *, detail=SHARP_DETAIL):
         "34": {"class_type": "KSampler", "inputs": {
             "model": ["31", 0], "seed": 0, "steps": 1, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
             "positive": ["33", 0], "negative": ["33", 0], "latent_image": ["33", 1], "denoise": 1.0}},
-        "35": {"class_type": "VSRDecode", "inputs": {"vae": ["32", 0], "samples": ["34", 0], "images": picture, "detail": float(detail)}},
-        "36": {"class_type": "ImageScale", "inputs": {
-            "image": ["35", 0], "upscale_method": "lanczos", "width": width, "height": height, "crop": "disabled"}},
+        "35": {"class_type": "H3VSRDecode", "inputs": {
+            "vae": ["32", 0], "samples": ["34", 0], "images": picture,
+            "detail": float(detail), "width": int(width), "height": int(height)}},
     })
-    graph["18"]["inputs"]["images"] = ["36", 0]
+    graph["18"]["inputs"]["images"] = ["35", 0]
 
 
 def active_take(clip):
@@ -5491,7 +5533,9 @@ def upscale_graph(folder, clip, take, source, name, files, detail=UPSCALE_DETAIL
             "34": {"class_type": "KSampler", "inputs": {
                 "model": ["31", 0], "seed": 0, "steps": 1, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
                 "positive": ["33", 0], "negative": ["33", 0], "latent_image": ["33", 1], "denoise": 1.0}},
-            "35": {"class_type": "VSRDecode", "inputs": {"vae": ["32", 0], "samples": ["34", 0], "images": ["30", 0], "detail": detail}},
+            "35": {"class_type": "H3VSRDecode", "inputs": {
+                "vae": ["32", 0], "samples": ["34", 0], "images": ["30", 0],
+                "detail": detail, "width": 0, "height": 0}},
             "18": {"class_type": "CreateVideo", "inputs": {"images": ["35", 0], "fps": float(FPS), "audio": ["30", 1]}},
         })
     else:
@@ -5883,7 +5927,7 @@ def _plan_edit_finish(project, folder, clip, base_draft, composite_source, exist
            "part": {"in": target_in, "out": target_out},
            "splice": {"file": composite_source["file"], "subfolder": composite_source.get("subfolder", ""),
                       "frames": total, "in": target_in, "out": target_out, "trim_start": trim_start, "is_edit": True}}
-    if "36" in graph:
+    if _sharp_size(graph):
         job["upscaler"], job["detail"] = SHARP_UPSCALER, SHARP_DETAIL
         job["models"]["video_upscaler"] = graph["31"]["inputs"]["unet_name"]
     if merged != [[0, total]]:
@@ -5956,8 +6000,8 @@ def _plan_partial_finish(project, folder, clip, base_draft, composite_source, ex
                       "frames": total, "in": req_in, "out": req_out, "trim_start": trim_start, "is_edit": False}}
     if "91" in graph:
         job["size"] = [graph["80"]["inputs"]["width"], graph["80"]["inputs"]["height"]]
-    elif "36" in graph:
-        job["size"] = [graph["36"]["inputs"]["width"], graph["36"]["inputs"]["height"]]
+    elif _sharp_size(graph):
+        job["size"] = _sharp_size(graph)
         job["upscaler"], job["detail"] = SHARP_UPSCALER, SHARP_DETAIL
         job["models"]["video_upscaler"] = graph["31"]["inputs"]["unet_name"]
     elif tuple(render_size(project, "final")[:2]) != tuple(frame_size(project, "final")):
@@ -6082,9 +6126,9 @@ def plan_render(project, folder, clip_id, quality, seed=None, available=None, de
                                    or graph["11"]["class_type"]))}
     if "91" in graph:
         job["size"] = [graph["80"]["inputs"]["width"], graph["80"]["inputs"]["height"]]
-    elif "36" in graph:
+    elif _sharp_size(graph):
         # A sharp final: the take records the upscaler that brought it to this size.
-        job["size"] = [graph["36"]["inputs"]["width"], graph["36"]["inputs"]["height"]]
+        job["size"] = _sharp_size(graph)
         job["upscaler"] = SHARP_UPSCALER
         job["detail"] = graph["35"]["inputs"].get("detail", SHARP_DETAIL)
         job["models"]["video_upscaler"] = graph["31"]["inputs"]["unet_name"]
@@ -6102,7 +6146,7 @@ def plan_render(project, folder, clip_id, quality, seed=None, available=None, de
         job["motion_audio"] = motion_audio
     if edit:
         job["edit"] = edit
-        if not ("36" in graph and edit["in"] == 0 and edit["out"] == source["frames"]):
+        if not (_sharp_size(graph) and edit["in"] == 0 and edit["out"] == source["frames"]):
             job["size"] = list(take_size(project, source))
         job["saved"] = {k: copy.deepcopy(original.get(k)) for k in SAVED_FIELDS}
         if source.get("source"):

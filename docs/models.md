@@ -68,11 +68,13 @@ is loaded once.
 | LightX2V H3 Turbo | the same two base files, and two 8-step Turbo LoRAs from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo), in `models/loras` or a folder inside it: `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` (1.96 GB), for clips with a cast picture or another reference, and `minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors` (2.12 GB), for clips that are only a prompt. Take the files with `comfyui` in their names. MiniMax H3 Community License | 4 and 8, euler |
 | MiniMax H3 | the same two base files, without the LoRA | 10 and 20, res_multistep |
 | Singularity v2 | `Minimax-h3_Singularity_ref2va_v2_pruned_int8.safetensors` | 10 and 20, res_multistep |
+| Singularity v3 | `Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors` from [DataifyResearch/Minimax-h3_Singularity_V3](https://huggingface.co/DataifyResearch/Minimax-h3_Singularity_V3) (hybrid ref2va blocks 0–24 + fl2va blocks 25–49 with HDR baked in; finals default to Realism Slider `0.5`) | 10 and 20, res_multistep |
 | DaSiWa Hybrid v4 | its int8 ref2va file from Civitai model 2877206 | 10 and 20, res_multistep |
 | DaSiWa Hybrid v4 Turbo | its turbo int8 ref2va file from the same model | 8 and 8, euler |
 | DaSiWa GXS v5 Turbo | `dasiwa_minimax_h3_ref2va_v5xs_pruned_graviton_turbo_int8_row-wise_convrot_runtime_mixed.safetensors`, or another file of the same release | 6 and 8, euler |
 | 10Eros Max beta 7 | `10Eros_Max_h3_8stepTURBO_beta7_fix1-native_int8_protected_edges_HQ.safetensors` from [TenStrip/10Eros-Max](https://huggingface.co/TenStrip/10Eros-Max), or another beta 7 file | 6 and 8, euler |
 | PRISM (Singularity x 10Eros Max), for short single shots; speech and extensions hold better on HyperFlow | `PRISM_DMAD_PDMD_int8.safetensors` (18.9 GiB) from [OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM](https://huggingface.co/OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM), or another `PRISM_DMAD_PDMD` file | 6 and 8, euler on the Beta57 schedule |
+| PRISM v3 TurboFusion (Singularity v3 x 10Eros Max) | `Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors` from [OliviaRossi/Minimax-H3-SingularityV3-x-10ErosMax-Ref2VA](https://huggingface.co/OliviaRossi/Minimax-H3-SingularityV3-x-10ErosMax-Ref2VA) (or its pruned BF16 variant); bakes 8-step LightX2V Turbo-Fusion without Realism Slider baked in, so finals default to Realism Slider `1.0` and a single-step `0.632` refine tail (avoids LightX2V's low-sigma token grid) | 6 and 8, euler |
 | Sulphur 3 | `s3.safetensors` or `s3_w4a8.safetensors` (in `models/diffusion_models` or `quantized/`) from [SulphurAI/Sulphur-3](https://huggingface.co/SulphurAI/Sulphur-3) | 10 and 20, res_multistep |
 | TriPRISM TurboFusion (Sulphur 3 x 10Eros Max x Singularity v2) | `s3_10ErosMax_SingularityV2_TriPRISM_turbofusion8s_realism15_int8_convrot.safetensors` from [OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion](https://huggingface.co/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion) (or its BF16 / W6A8 / W4A8 variants); finals default to Realism Slider `0.5` (since 1.5 is baked in) and a single-step `0.632` refine tail (avoids LightX2V's low-sigma token grid) | 6 and 8, euler |
 
@@ -173,8 +175,9 @@ sound together at that rate, and it has no setting for another.
 A Sharp final samples once at Large, is enlarged two times by RelayVSR (see
 below) and is scaled down to the Full size. It skips the second sampling pass,
 so it is quicker, edges come out crisper and skin keeps the smoother look of
-the sampled size. It holds every enlarged frame in system memory, so a long
-clip needs a lot of it: an eight-second clip can need more than 48 GB.
+the sampled size. `H3VSRDecode` streams RelayVSR frame by frame directly to the
+target size on GPU, holding one target-resolution buffer in host RAM (about
+3.5–5 GB for a 6–8 s 1088p clip) instead of multiple full 2× copies.
 
 ## Upscalers
 
@@ -235,6 +238,7 @@ The H3 LoRA node applies a LoRA trained on MiniMax H3.
   the schedule, such as `start_sigma = 0.68` to keep early composition steps
   untouched and apply the LoRA on detail steps.
 - Several H3 LoRA nodes in a row stack.
+- Extracted Singularity v3 LoRAs from [WAS/Minimax-h3_Singularity_v3_lora](https://huggingface.co/WAS/Minimax-h3_Singularity_v3_lora) (`b0-24`, `refiner`, `r32`) attach cleanly through H3 LoRA.
 
 In the editor, a project has its own LoRAs. The Project tab of the panel on the
 right has a LoRAs section: search `models/loras` to add one, drag its slider

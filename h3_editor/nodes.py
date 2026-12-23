@@ -23,6 +23,7 @@ from . import media
 from . import holds
 from . import style_timeline
 from . import vosr2
+from . import vsr_decode
 from . import motion_replace
 from . import face_detail
 
@@ -393,6 +394,52 @@ class H3VOSR2Video(io.ComfyNode):
 
         vosr2.stream_video(source, os.path.join(folder, name), transform, comfy.model_management.throw_exception_if_processing_interrupted, progress)
         return io.NodeOutput(ui=ui.PreviewVideo([ui.SavedResult(name, subfolder, io.FolderType.output)]))
+
+
+class H3VSRDecode(io.ComfyNode):
+    """Stream RelayVSR Flash decoding directly into one NHWC output tensor, with optional GPU downscale."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3VSRDecode",
+            display_name="H3 VSR Decode",
+            category="minimax/h3",
+            description=(
+                "Decode RelayVSR latents frame by frame with optional direct GPU downscaling to avoid "
+                "holding multiple full 2x buffers in host RAM."
+            ),
+            inputs=[
+                io.Vae.Input("vae"),
+                io.Latent.Input("samples"),
+                io.Image.Input("images", tooltip="The same low-quality video given to RelayVSRConditioning."),
+                io.Float.Input(
+                    "detail",
+                    default=1.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.01,
+                    tooltip="How much of the detail the decoder adds to the bicubic upscale is kept.",
+                ),
+                io.Int.Input("width", default=0, min=0, max=8192, optional=True,
+                             tooltip="Target output width when resizing per frame during decode. 0 keeps native 2x size."),
+                io.Int.Input("height", default=0, min=0, max=8192, optional=True,
+                             tooltip="Target output height when resizing per frame during decode. 0 keeps native 2x size."),
+            ],
+            outputs=[io.Image.Output()],
+        )
+
+    @classmethod
+    def execute(cls, vae, samples, images, detail=1.0, width=0, height=0) -> io.NodeOutput:
+        out = vsr_decode.decode_relay_vsr(
+            vae,
+            samples["samples"],
+            images,
+            detail=float(detail),
+            width=int(width or 0),
+            height=int(height or 0),
+        )
+        return io.NodeOutput(out)
 
 
 class H3LoadStill(io.ComfyNode):
@@ -1757,6 +1804,7 @@ class H3CompositeFaceCrop(io.ComfyNode):
 
 NODE_CLASS_MAPPINGS = {"H3SpriteGuide": H3SpriteGuide, "H3DefringeMatte": H3DefringeMatte, "H3SpriteSheet": H3SpriteSheet, "H3Take": H3Take, "H3LoadClip": H3LoadClip, "H3SaveHold": H3SaveHold, "H3LoadStill": H3LoadStill, "H3LoadSound": H3LoadSound,
                        "H3VOSR2Video": H3VOSR2Video,
+                       "H3VSRDecode": H3VSRDecode,
                        "H3StyleGuider": H3StyleGuider,
                        "H3Lora": H3Lora, "H3LoadTake": H3LoadTake, "H3RefineLatent": H3RefineLatent, "H3AnchorLatent": H3AnchorLatent, "H3TailGuide": H3TailGuide, "H3HyperFlowLoader": H3HyperFlowLoader,
                        "H3HybridLoader": H3HybridLoader,
@@ -1769,6 +1817,7 @@ NODE_CLASS_MAPPINGS = {"H3SpriteGuide": H3SpriteGuide, "H3DefringeMatte": H3Defr
                        "H3CompositeSourcePlate": H3CompositeSourcePlate, "H3FlashControlNetApply": H3FlashControlNetApply}
 NODE_DISPLAY_NAME_MAPPINGS = {"H3SpriteGuide": "H3 Sprite Motion Guide", "H3DefringeMatte": "H3 Defringe Matte", "H3SpriteSheet": "H3 Sprite Sheet", "H3Take": "H3 Take", "H3LoadClip": "H3 Load Clip", "H3SaveHold": "H3 Save Hold", "H3LoadStill": "H3 Load Still",
                               "H3VOSR2Video": "H3 VOSR2 Video (experimental)",
+                              "H3VSRDecode": "H3 VSR Decode",
                               "H3StyleGuider": "H3 Style Guider (experimental)",
                               "H3LoadSound": "H3 Load Sound", "H3Lora": "H3 LoRA", "H3LoadTake": "H3 Load Take", "H3RefineLatent": "H3 Refine Latent", "H3AnchorLatent": "H3 Anchor Latent (experimental)", "H3TailGuide": "H3 Tail Guide (experimental)",
                               "H3HyperFlowLoader": "H3 HyperFlow Loader", "H3HybridLoader": "H3 Hybrid Block Loader", "H3HyperFlowSigmas": "H3 HyperFlow Sigmas",

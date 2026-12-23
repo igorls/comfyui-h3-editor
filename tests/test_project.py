@@ -642,7 +642,8 @@ class PartialFinishTest(unittest.TestCase):
                                              part={"in": 100, "out": 240}, has_latents=lambda t: True)
         self.assertIn("Sharp", job_sharp["finish_fallback"])
         self.assertEqual(graph_sharp["15"]["class_type"], "SamplerCustomAdvanced")
-        self.assertIn("36", graph_sharp)
+        self.assertEqual(graph_sharp["35"]["class_type"], "H3VSRDecode")
+        self.assertNotIn("36", graph_sharp)
 
     def test_partial_finish_on_normal_generated_draft_slices_latents_and_shifts_timing(self):
         project = new_project("Cut")
@@ -762,13 +763,16 @@ class SizeTest(unittest.TestCase):
         self.assertEqual((graph["10"]["inputs"]["width"], graph["10"]["inputs"]["height"]), (1344, 768))
         self.assertNotIn("80", graph)
         self.assertEqual(graph["33"]["inputs"]["images"], ["16", 0])
+        self.assertEqual(graph["35"]["class_type"], "H3VSRDecode")
         self.assertEqual(graph["35"]["inputs"]["detail"], 1.0)
-        self.assertEqual((graph["36"]["inputs"]["width"], graph["36"]["inputs"]["height"]), (1920, 1088))
-        self.assertEqual(graph["18"]["inputs"]["images"], ["36", 0])
+        self.assertEqual((graph["35"]["inputs"]["width"], graph["35"]["inputs"]["height"]), (1920, 1088))
+        self.assertEqual(graph["18"]["inputs"]["images"], ["35", 0])
+        self.assertNotIn("36", graph)
         self.assertEqual((job["size"], job["upscaler"]), ([1920, 1088], "relayvsr"))
         self.assertEqual(job["models"]["video_upscaler"], "relayvsr/relayvsr_x2_lightx2v_int8_convrot.safetensors")
         # A draft of the same project is as any other draft.
         _, draft = plan_render(project, "x", made["id"], "draft", 3, HYPERFLOW | FINALS | relay)
+        self.assertNotIn("35", draft)
         self.assertNotIn("36", draft)
 
     def test_a_sharp_final_names_the_upscaler_files_it_is_missing(self):
@@ -1323,7 +1327,7 @@ class CheckpointTest(unittest.TestCase):
             self.own(lora="no")
 
     def test_the_merged_community_checkpoints_are_built_in(self):
-        for name, steps in (("eros", (6, 8)), ("dasiwa_v5", (6, 8)), ("triprism", (6, 8))):
+        for name, steps in (("eros", (6, 8)), ("dasiwa_v5", (6, 8)), ("prism_v3", (6, 8)), ("triprism", (6, 8))):
             project = new_project("x")
             set_project(project, {"profile": name})
             draft = render_graph(project, "x", clip(), "t1", "draft", 3)
@@ -1349,6 +1353,35 @@ class CheckpointTest(unittest.TestCase):
         # PRISM is also very sharp/textured out of the box, so finals default to a lighter Realism V2 pass (0.5).
         prism_final = render_graph(dict(new_project("x"), profile="prism"), "x", clip(), "t1", "final", 3)
         self.assertAlmostEqual(prism_final["95"]["inputs"]["strength"], 0.5)
+        # PRISM v3 TurboFusion bakes 8-step Turbo-Fusion without Realism baked in: single-step 0.632 refine tail and Realism 1.0.
+        pv3_final = render_graph(dict(new_project("x"), profile="prism_v3"), "x", clip(), "t1", "final", 3)
+        self.assertEqual(pv3_final["87"]["inputs"]["sigmas"], "0.632, 0.0")
+        self.assertAlmostEqual(pv3_final["95"]["inputs"]["strength"], 1.0)
+        pv3_override = render_graph(dict(new_project("x"), profile="prism_v3", realism=0.5), "x", clip(), "t1", "final", 3)
+        self.assertAlmostEqual(pv3_override["95"]["inputs"]["strength"], 0.5)
+        pv3_bf16 = "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_bf16.safetensors"
+        self.assertEqual(render_graph(dict(new_project("x"), profile="prism_v3"), "x", clip(), "t1", "draft", 3, {pv3_bf16})["1"]["inputs"]["unet_name"],
+                         pv3_bf16)
+        pv3_nonturbo = "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_pruned_int8_convrot.safetensors"
+        self.assertEqual(profile_status({pv3_nonturbo})[[r["id"] for r in profile_status({pv3_nonturbo})].index("prism_v3")]["available"], False)
+        # Singularity v3 is a 20-step hybrid fine-tune with HDR baked in (Realism 0.5); Singularity v2 remains intact.
+        v3_project = new_project("x")
+        set_project(v3_project, {"profile": "singularity_v3"})
+        v3_bf16 = "Minimax-h3_Singularity_ref2va_v3_pruned_bf16.safetensors"
+        v3_draft = render_graph(v3_project, "x", clip(), "t1", "draft", 3, {v3_bf16})
+        v3_final = render_graph(v3_project, "x", clip(), "t1", "final", 3, FINALS | {v3_bf16})
+        self.assertEqual(v3_draft["1"]["inputs"]["unet_name"], v3_bf16)
+        self.assertEqual((v3_draft["12"]["inputs"]["steps"], v3_final["12"]["inputs"]["steps"]), (10, 20))
+        self.assertEqual((v3_draft["11"]["inputs"]["sampler_name"], v3_draft["12"]["inputs"]["scheduler"]), ("res_multistep", "simple"))
+        self.assertEqual(v3_draft["10"]["inputs"]["checkpoint"], "ref2va")
+        self.assertEqual(v3_final["87"]["class_type"], "SplitSigmas")
+        self.assertEqual(v3_final["87"]["inputs"]["step"], 17)
+        self.assertNotIn("94", v3_draft)
+        self.assertAlmostEqual(v3_final["95"]["inputs"]["strength"], 0.5)
+        v3_override = render_graph(dict(new_project("x"), profile="singularity_v3", realism=1.2), "x", clip(), "t1", "final", 3)
+        self.assertAlmostEqual(v3_override["95"]["inputs"]["strength"], 1.2)
+        v2_draft = render_graph(dict(new_project("x"), profile="singularity"), "x", clip(), "t1", "draft", 3)
+        self.assertEqual(v2_draft["1"]["inputs"]["unet_name"], "Minimax-h3_Singularity_ref2va_v2_pruned_int8.safetensors")
         # Sulphur 3 is a 20-step res_multistep community fine-tune and falls back to its W4A8 quant.
         s3_project = new_project("x")
         set_project(s3_project, {"profile": "sulphur3"})
@@ -1361,8 +1394,9 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(s3_final["87"]["inputs"]["step"], 17)
         self.assertNotIn("94", s3_draft)
         rows = {row["id"]: row for row in profile_status(set())}
-        self.assertEqual((rows["h3_turbo"]["lora"], rows["eros"]["lora"], rows["triprism"]["lora"], rows["sulphur3"]["lora"]),
-                         (PROFILES["h3_turbo"]["lora"][0], None, None, None))
+        self.assertEqual((rows["h3_turbo"]["lora"], rows["eros"]["lora"], rows["singularity_v3"]["lora"],
+                          rows["prism_v3"]["lora"], rows["triprism"]["lora"], rows["sulphur3"]["lora"]),
+                         (PROFILES["h3_turbo"]["lora"][0], None, None, None, None, None))
 
     def test_one_clip_can_render_on_it(self):
         project = self.own()
@@ -2038,8 +2072,10 @@ class MotionTransferIntegrationTest(unittest.TestCase):
         # Samples at medium (544x960) then RelayVSR 2x to refine size (1088x1920)
         self.assertEqual((graph["10"]["inputs"]["width"], graph["10"]["inputs"]["height"]), (544, 960))
         self.assertEqual(graph["33"]["inputs"]["images"], ["250", 0])
+        self.assertEqual(graph["35"]["class_type"], "H3VSRDecode")
         self.assertEqual(graph["35"]["inputs"]["images"], ["250", 0])
-        self.assertEqual((graph["36"]["inputs"]["width"], graph["36"]["inputs"]["height"]), (1088, 1920))
+        self.assertEqual((graph["35"]["inputs"]["width"], graph["35"]["inputs"]["height"]), (1088, 1920))
+        self.assertNotIn("36", graph)
         self.assertEqual(job["size"], [1088, 1920])
         self.assertNotIn("80", graph)
 
@@ -2049,7 +2085,9 @@ class MotionTransferIntegrationTest(unittest.TestCase):
         job2, graph2 = plan_render(project, "dance", mc["id"], "final", seed=5, available=self.REPLACE_FILES)
         self.assertEqual((graph2["10"]["inputs"]["width"], graph2["10"]["inputs"]["height"]), (544, 960))
         self.assertEqual(job2["size"], [1088, 1920])
-        self.assertIn("36", graph2)
+        self.assertEqual(graph2["35"]["class_type"], "H3VSRDecode")
+        self.assertEqual((graph2["35"]["inputs"]["width"], graph2["35"]["inputs"]["height"]), (1088, 1920))
+        self.assertNotIn("36", graph2)
         self.assertNotIn("80", graph2)
 
     def test_auto_style_draft_floor_lookahead_and_swap_guard(self):
@@ -2251,15 +2289,18 @@ class MotionTransferIntegrationTest(unittest.TestCase):
         self.assertEqual(fallback_graph["11"]["class_type"], "KSamplerSelect")
         self.assertNotIn("86", fallback_graph)
 
-        # F2 (fast_sharp): 768x1344 Pass-1 + RelayVSR 2x (detail=0.85) FIRST, then lossless 1080p plate ("250") AFTER ("36")
+        # F2 (fast_sharp): 768x1344 Pass-1 + RelayVSR 2x (detail=0.85) FIRST, then lossless 1080p plate ("250") AFTER ("35")
         update_clip(project, mc["id"], {"motion": {**mc["motion"], "preset": "fast_sharp", "sharp": True}})
         f2_job, f2_graph = plan_render(project, "dance", mc["id"], "final", seed=42, available=files)
         self.assertEqual((f2_graph["10"]["inputs"]["width"], f2_graph["10"]["inputs"]["height"]), (768, 1344))
         self.assertNotIn("90", f2_graph)
+        self.assertEqual(f2_graph["35"]["class_type"], "H3VSRDecode")
         self.assertEqual(f2_graph["35"]["inputs"]["detail"], 0.85)
+        self.assertEqual((f2_graph["35"]["inputs"]["width"], f2_graph["35"]["inputs"]["height"]), (1088, 1920))
         self.assertEqual(f2_job["detail"], 0.85)
-        self.assertEqual(f2_graph["250"]["inputs"]["generated"], ["36", 0])
+        self.assertEqual(f2_graph["250"]["inputs"]["generated"], ["35", 0])
         self.assertEqual(f2_graph["18"]["inputs"]["images"], ["250", 0])
+        self.assertNotIn("36", f2_graph)
 
     def test_rescene_m5_m7_and_multi_window_double_latent_carry(self):
         # M5 pure motion transfer requires ZERO optional SAM3 or pose packs — works with HyperFlow + finals alone!
