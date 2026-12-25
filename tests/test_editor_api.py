@@ -229,6 +229,7 @@ class MotionAudioAndPromptEditTest(unittest.IsolatedAsyncioTestCase):
         cmd2 = recorded[-1]
         self.assertIn("anullsrc=r=48000:cl=stereo", cmd2)
         self.assertIn("trim=end_frame=60,setpts=PTS-STARTPTS", cmd2)
+        self.assertEqual(cmd2[cmd2.index("-r") + 1], "24")
         self.assertFalse(any("scale=" in arg for arg in cmd2))
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe")
@@ -314,6 +315,8 @@ class MotionAudioAndPromptEditTest(unittest.IsolatedAsyncioTestCase):
             })
         fc_partial = recorded[-1][recorded[-1].index("-filter_complex") + 1]
         self.assertIn("scale=544:960:", fc_partial)
+        self.assertIn("settb=1/24,setpts=N", fc_partial)
+        self.assertEqual(recorded[-1][recorded[-1].index("-r") + 1], "24")
 
     async def test_assemble_splice_pins_cfr_output_and_reports_a_wrong_count(self):
         source_path = os.path.join(self.clips_dir, "src.mp4")
@@ -378,7 +381,7 @@ class MotionAudioAndPromptEditTest(unittest.IsolatedAsyncioTestCase):
             "-frames:v", "73", "-c:v", "libx264", "-pix_fmt", "yuv420p", rendered_path,
         ], check=True)
 
-        def probe(path):
+        def probe(path, count=True):
             out = subprocess.check_output([
                 "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
                 "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_read_frames",
@@ -390,7 +393,11 @@ class MotionAudioAndPromptEditTest(unittest.IsolatedAsyncioTestCase):
                     "r_frame_rate": s["r_frame_rate"], "avg_frame_rate": s["avg_frame_rate"],
                     "duration": float(data["format"]["duration"])}
 
-        with self._run_with_stubs():
+        async def probe_async(path, count=True):
+            return probe(path, count)
+
+        with self._run_with_stubs(), \
+             mock.patch.object(self.api, "video_info", side_effect=probe_async):
             out = await self.api.assemble_splice(rendered_path, {
                 "file": "real_src.mp4", "subfolder": "h3take_projects/p/clips", "frames": 90,
                 "in": 30, "out": 90, "trim_start": 13, "is_edit": False,
