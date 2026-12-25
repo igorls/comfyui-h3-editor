@@ -1,4 +1,4 @@
-"""CPU unit tests for editor_api motion model downloader routes, mux_motion_audio, assemble_prompt_edit, and edit.motion."""
+"""CPU unit tests for editor_api motion model downloader routes, mux_motion_audio, assemble_prompt_edit, assemble_splice, and edit.motion."""
 
 import importlib.util
 import json
@@ -251,10 +251,11 @@ class MotionAudioAndPromptEditTest(unittest.IsolatedAsyncioTestCase):
         def probe(path, count=True):
             out = subprocess.check_output([
                 "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
-                "-show_entries", "stream=width,height,nb_read_frames", "-of", "json", path,
+                "-show_entries", "stream=width,height,avg_frame_rate,nb_read_frames", "-of", "json", path,
             ], text=True)
             s = json.loads(out)["streams"][0]
-            return {"width": int(s["width"]), "height": int(s["height"]), "frames": int(s["nb_read_frames"])}
+            return {"width": int(s["width"]), "height": int(s["height"]), "frames": int(s["nb_read_frames"]),
+                    "avg_frame_rate": s["avg_frame_rate"]}
 
         async def probe_async(path, count=True):
             return probe(path, count)
@@ -268,6 +269,7 @@ class MotionAudioAndPromptEditTest(unittest.IsolatedAsyncioTestCase):
 
         result = probe(rendered_path)
         self.assertEqual((result["width"], result["height"], result["frames"]), (1088, 1920, 60))
+        self.assertEqual(result["avg_frame_rate"], "24/1")
 
     async def test_assemble_prompt_edit_preserves_full_clip_sharp_resolution_and_keeps_partial_at_source(self):
         source_path = os.path.join(self.clips_dir, "src.mp4")
@@ -312,6 +314,94 @@ class MotionAudioAndPromptEditTest(unittest.IsolatedAsyncioTestCase):
             })
         fc_partial = recorded[-1][recorded[-1].index("-filter_complex") + 1]
         self.assertIn("scale=544:960:", fc_partial)
+
+    async def test_assemble_splice_pins_cfr_output_and_reports_a_wrong_count(self):
+        source_path = os.path.join(self.clips_dir, "src.mp4")
+        rendered_path = os.path.join(self.clips_dir, "ren.mp4")
+        with open(source_path, "wb") as f:
+            f.write(b"src")
+        with open(rendered_path, "wb") as f:
+            f.write(b"ren")
+
+        recorded = []
+
+        async def fake_run(args):
+            recorded.append(list(args))
+            with open(args[-1], "wb") as f:
+                f.write(b"spliced")
+            return ""
+
+        splice = {"file": "src.mp4", "subfolder": "h3take_projects/p/clips", "frames": 90,
+                  "in": 30, "out": 90, "trim_start": 13, "is_edit": False}
+        # The join is normalized to an integer 24 fps clock and the output rate is pinned, so the
+        # encoder can neither duplicate frames nor drift to a variable rate.
+        with self._run_with_stubs(), \
+             mock.patch.object(self.api, "video_info", side_effect=[
+                 {"width": 640, "height": 352},
+                 {"width": 960, "height": 544, "frames": 73},
+                 {"width": 960, "height": 544, "frames": 90},
+             ]), \
+             mock.patch.object(self.api, "run", side_effect=fake_run):
+            out = await self.api.assemble_splice(rendered_path, splice)
+        cmd = recorded[-1]
+        self.assertEqual(cmd[cmd.index("-r") + 1], "24")
+        self.assertNotIn("-fps_mode", cmd)
+        self.assertIn("settb=1/24,setpts=N", cmd[cmd.index("-filter_complex") + 1])
+        self.assertTrue(out.endswith("_part.mp4"))
+
+        # A build that duplicates frames is reported with the numbers it produced.
+        with self._run_with_stubs(), \
+             mock.patch.object(self.api, "video_info", side_effect=[
+                 {"width": 640, "height": 352},
+                 {"width": 960, "height": 544, "frames": 73},
+                 {"width": 960, "height": 544, "frames": 93},
+             ]), \
+             mock.patch.object(self.api, "run", side_effect=fake_run):
+            with self.assertRaises(self.api.web.HTTPInternalServerError) as caught:
+                await self.api.assemble_splice(rendered_path, splice)
+        self.assertIn("93 frames came back, 90 were expected", caught.exception.text)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe")
+    async def test_assemble_splice_real_ffmpeg_keeps_exact_frames_and_cfr_timing(self):
+        source_path = os.path.join(self.clips_dir, "real_src.mp4")
+        rendered_path = os.path.join(self.clips_dir, "real_ren.mp4")
+        # A 90-frame draft at draft size and a 73-frame refine slice at a larger size, both 24 fps.
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=640x352:r=24:d=3.75",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=32000:duration=3.75",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", source_path,
+        ], check=True)
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=green:s=960x544:r=24:d=3.042",
+            "-frames:v", "73", "-c:v", "libx264", "-pix_fmt", "yuv420p", rendered_path,
+        ], check=True)
+
+        def probe(path):
+            out = subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+                "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_read_frames",
+                "-show_entries", "format=duration", "-of", "json", path,
+            ], text=True)
+            data = json.loads(out)
+            s = data["streams"][0]
+            return {"width": int(s["width"]), "height": int(s["height"]), "frames": int(s["nb_read_frames"]),
+                    "r_frame_rate": s["r_frame_rate"], "avg_frame_rate": s["avg_frame_rate"],
+                    "duration": float(data["format"]["duration"])}
+
+        with self._run_with_stubs():
+            out = await self.api.assemble_splice(rendered_path, {
+                "file": "real_src.mp4", "subfolder": "h3take_projects/p/clips", "frames": 90,
+                "in": 30, "out": 90, "trim_start": 13, "is_edit": False,
+            })
+        result = probe(out)
+        # Before the fix, a bundled static build resampled the join to 25 fps and returned 93 frames;
+        # passthrough alone kept the count but left a variable-rate file a frame short in duration.
+        self.assertEqual((result["width"], result["height"], result["frames"]), (960, 544, 90))
+        self.assertEqual(result["r_frame_rate"], "24/1")
+        self.assertEqual(result["avg_frame_rate"], "24/1")
+        self.assertAlmostEqual(result["duration"], 3.75, places=5)
 
     async def test_backwards_compatible_edit_motion_supports_replace_up_to_30s_and_sharp_size(self):
         avail = set(store.PROFILES["hyperflow"]["unet"] + store.PROFILES["hyperflow"]["unet_text"]) | {

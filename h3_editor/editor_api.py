@@ -3469,16 +3469,23 @@ async def assemble_splice(rendered, splice):
     if last < total:
         filters.append(f"[1:v]trim=start_frame={last},{fit}[suffix]")
         segments.append("[suffix]")
-    filters.append("".join(segments) + f"concat=n={len(segments)}:v=1:a=0,setpts=N/({store.FPS}*TB)[picture]")
+    filters.append("".join(segments) + f"concat=n={len(segments)}:v=1:a=0,settb=1/{store.FPS},setpts=N[picture]")
     target = os.path.splitext(rendered)[0] + "_part.mp4"
     temporary = target + ".tmp.mp4"
     try:
+        # The concat output carries no frame rate: static ffmpeg builds may fall back to 25 fps and
+        # duplicate frames, and passthrough would leave a VFR file. An integer 24 fps clock with a
+        # pinned output rate keeps the count, the rate and the duration exact on every build.
         await run(["ffmpeg", "-y", "-v", "error", "-i", rendered, "-i", source,
                    "-filter_complex", ";".join(filters), "-map", "[picture]", "-map", "1:a:0?",
                    "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                   "-r", str(store.FPS),
                    "-movflags", "+faststart", temporary])
-        if (await video_info(temporary))["frames"] != total:
-            raise web.HTTPInternalServerError(text="the finalized part did not match the take's frame count")
+        frames = (await video_info(temporary))["frames"]
+        if frames != total:
+            raise web.HTTPInternalServerError(
+                text="the finalized part did not match the take's frame count: %s frames came back, %s were expected"
+                     % (frames, total))
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
@@ -3514,12 +3521,16 @@ async def mux_motion_audio(rendered, motion_audio):
         args.extend(["-c:v", "copy"])
     else:
         args.extend(["-vf", f"trim=end_frame={expected},setpts=PTS-STARTPTS",
-                     "-c:v", "libx264", "-crf", "15", "-pix_fmt", "yuv420p"])
+                     "-c:v", "libx264", "-crf", "15", "-pix_fmt", "yuv420p",
+                     "-r", str(store.FPS)])
     args.extend(["-movflags", "+faststart", temporary])
     try:
         await run(args)
-        if (await video_info(temporary))["frames"] != expected:
-            raise web.HTTPInternalServerError(text="the motion clip did not match the selected frame count")
+        frames = (await video_info(temporary))["frames"]
+        if frames != expected:
+            raise web.HTTPInternalServerError(
+                text="the motion clip did not match the selected frame count: %s frames came back, %s were expected"
+                     % (frames, expected))
         os.replace(temporary, rendered)
     finally:
         if os.path.exists(temporary):
@@ -3552,16 +3563,23 @@ async def assemble_prompt_edit(rendered, edit):
     if last < total:
         filters.append(f"[1:v]trim=start_frame={last},setsar=1,setpts=PTS-STARTPTS[suffix]")
         segments.append("[suffix]")
-    filters.append("".join(segments) + f"concat=n={len(segments)}:v=1:a=0,setpts=N/({store.FPS}*TB)[picture]")
+    filters.append("".join(segments) + f"concat=n={len(segments)}:v=1:a=0,settb=1/{store.FPS},setpts=N[picture]")
     target = os.path.splitext(rendered)[0] + "_edit.mp4"
     temporary = target + ".tmp.mp4"
     try:
+        # The concat output carries no frame rate: static ffmpeg builds may fall back to 25 fps and
+        # duplicate frames, and passthrough would leave a VFR file. An integer 24 fps clock with a
+        # pinned output rate keeps the count, the rate and the duration exact on every build.
         await run(["ffmpeg", "-y", "-v", "error", "-i", rendered, "-i", source,
                    "-filter_complex", ";".join(filters), "-map", "[picture]", "-map", "1:a:0?",
                    "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                   "-r", str(store.FPS),
                    "-movflags", "+faststart", temporary])
-        if (await video_info(temporary))["frames"] != total:
-            raise web.HTTPInternalServerError(text="the edit did not match the source frame count")
+        frames = (await video_info(temporary))["frames"]
+        if frames != total:
+            raise web.HTTPInternalServerError(
+                text="the edit did not match the source frame count: %s frames came back, %s were expected"
+                     % (frames, total))
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
