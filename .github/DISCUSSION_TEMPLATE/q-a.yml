@@ -9,7 +9,7 @@ body:
     attributes:
       label: H3 Editor version
       description: The version you installed, from the ComfyUI custom node list, a release tag, or a git commit.
-      placeholder: "e.g. 0.20.0"
+      placeholder: "e.g. 0.21.0"
     validations:
       required: true
 
