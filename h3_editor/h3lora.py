@@ -174,16 +174,24 @@ def _swiglu(x):
     return F.silu(gate) * hidden
 
 
-class StackedLoRA(comfy.weight_adapter.LoRAAdapter):
+class StackedLoRA(comfy.weight_adapter.WeightAdapterBase):
     """One or more plain LoRAs on one Linear or factorized layer, added to its output at run time.
 
     The updates go straight into the layer's fresh output, so each adds one temporary,
     not the three of ComfyUI's stock bypass. Each entry may carry its own (start, end) sigma window.
+
+    Inherits from WeightAdapterBase rather than LoRAAdapter because self.weights stores flat
+    (up_0, down_0, ...) pairs instead of LoRAAdapter's 6-tuple (up, down, alpha, mid, dora_scale,
+    reshape), so third-party BypassForwardHook patches checking isinstance(adapter, LoRAAdapter)
+    must not index into it.
     """
+
+    name = "h3_stacked_lora"
 
     def __init__(self, key, parts, state=None):
         unpacked = [(p[0], p[1], p[2], p[3] if len(p) > 3 else FULL_WINDOW) for p in parts]
-        super().__init__({key}, tuple(tensor for up, down, _, _ in unpacked for tensor in (up, down)))
+        self.loaded_keys = {key}
+        self.weights = tuple(tensor for up, down, _, _ in unpacked for tensor in (up, down))
         self.scales = [scale for _, _, scale, _ in unpacked]
         self.windows = [window for _, _, _, window in unpacked]
         self.state = state
@@ -289,6 +297,15 @@ def adaln_forward(base, pairs, table, state=None):
     return forward
 
 
+def _module_from_patch_key(key):
+    """The layer path inside diffusion_model from a ComfyUI patch key, without garbling non-weight keys."""
+    name = key[len("diffusion_model."):] if key.startswith("diffusion_model.") else key
+    for suffix in (".weight", ".bias"):
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
 def apply(model, lora_path, lora_name, strength, mode="auto", start_sigma=1.0, end_sigma=0.0):
     """The model with this LoRA added on top of any H3 LoRAs already on it."""
     if strength == 0:
@@ -350,22 +367,28 @@ def apply(model, lora_path, lora_name, strength, mode="auto", start_sigma=1.0, e
     merge_dense = (mode == "merge" or is_gguf(dm)) and window == FULL_WINDOW
     merged = {m: key for m, key in targets.items() if merge_dense and m in dense}
     bypass = {}
+    extra_patches = {}
     for key, adapter in comfy.lora.load_lora(lora, {m: k for m, k in targets.items() if m not in merged},
                                              log_missing=False).items():
-        module = key[len("diffusion_model."):-len(".weight")]
+        if isinstance(adapter, tuple) and adapter and adapter[0] == "config":
+            continue
+        module = _module_from_patch_key(key)
         weights = adapter.weights if isinstance(adapter, comfy.weight_adapter.LoRAAdapter) else None
-        if weights is None or any(part is not None for part in weights[3:5]):
-            # Not a plain LoRA (a LoCon mid or DoRA scale): merge it when the model has a dense weight.
+        if weights is None or len(weights) < 5 or any(part is not None for part in weights[3:5]):
+            # Not a plain LoRA (a LoCon mid, DoRA scale, diff, or bias): merge it when the model has a dense weight.
             if module in dense:
-                merged[module] = key
+                extra_patches[key] = adapter
             else:
                 missing.append(module)
             continue
         up, down, alpha = weights[0], weights[1], weights[2]
         scale = (float(alpha) / down.shape[0] if alpha is not None else 1.0) * strength
         bypass[key] = (up, down, scale, window)
-    if merged:
-        new.add_patches(comfy.lora.load_lora(lora, merged, log_missing=False), strength)
+    patches = comfy.lora.load_lora(lora, merged, log_missing=False) if merged else {}
+    patches = {k: v for k, v in patches.items() if not (isinstance(v, tuple) and v and v[0] == "config")}
+    patches.update(extra_patches)
+    if patches:
+        new.add_patches(patches, strength)
 
     pairs = {}
     if pruned:
@@ -398,7 +421,7 @@ def apply(model, lora_path, lora_name, strength, mode="auto", start_sigma=1.0, e
             len(missing), "layer" if len(missing) == 1 else "layers",
             ", ".join(missing[:4]) + (" ..." if len(missing) > 4 else "")))
     logging.info("H3 LoRA %s at %s: %s layers, %s at run time, %s merged, %s adaLN at run time%s",
-                 lora_name, strength, len(modules), len(bypass), len(merged), len(pairs),
+                 lora_name, strength, len(modules), len(bypass), len(patches), len(pairs),
                  "; " + "; ".join(notes) if notes else "")
     return new
 

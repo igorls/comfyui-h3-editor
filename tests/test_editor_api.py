@@ -708,6 +708,26 @@ class CutChecksAndContinuityApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("audio_dips", {c["kind"] for c in cont2})
             self.assertNotIn("audio_resets", {c["kind"] for c in cont2})
 
+    async def test_save_presets_persists_custom_checkpoint_lora(self):
+        payload = {
+            "checkpoints": [{
+                "id": "m_turbo",
+                "title": "DopeRef Turbo",
+                "unet": "dope_ref.safetensors",
+                "base": "h3",
+                "steps": {"draft": 8, "final": 8},
+                "lora": {"file": "MiniMax-H3/my_turbo.safetensors", "strength": 0.85},
+            }],
+        }
+        with mock.patch.dict(sys.modules, {"folder_paths": self.folder_paths, "nodes": self.comfy_nodes}):
+            saved = await self.api.save_presets(_FakeRequest(body=payload))
+            self.assertEqual(saved.status, 200)
+            body = json.loads(saved.text)
+            self.assertEqual(body["checkpoints"][0]["lora"], {"file": "MiniMax-H3/my_turbo.safetensors", "strength": 0.85})
+            listed = await self.api.presets(_FakeRequest())
+            self.assertEqual(json.loads(listed.text)["checkpoints"][0]["lora"],
+                             {"file": "MiniMax-H3/my_turbo.safetensors", "strength": 0.85})
+
 
 if __name__ == "__main__":
     unittest.main()

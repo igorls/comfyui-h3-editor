@@ -61,6 +61,8 @@ class StackedLoraTest(unittest.TestCase):
         x = torch.randn(3, 6)
         parts = [(torch.randn(5, 2), torch.randn(2, 6), 0.5), (torch.randn(5, 1), torch.randn(1, 6), -1.5)]
         adapter = h3lora.StackedLoRA("diffusion_model.l.weight", parts)
+        self.assertIsInstance(adapter, comfy.weight_adapter.WeightAdapterBase)
+        self.assertNotIsInstance(adapter, comfy.weight_adapter.LoRAAdapter)
         out = adapter.bypass_forward(linear.forward, x)
         expected = linear(x) + sum(scale * (x @ down.T @ up.T) for up, down, scale in parts)
         self.assertTrue(torch.allclose(out, expected, atol=1e-5))
@@ -330,6 +332,246 @@ class PrunedBaseAdalnTest(unittest.TestCase):
         self.assertEqual(entry["adaln"], {})
         self.assertEqual(list(entry["bypass"]), ["diffusion_model.blocks.2.attn.qkv_proj.weight"])
         self.assertEqual(len(patched.patches), 0)
+
+
+class StackedLoraCompatAndConfigKeyTest(unittest.TestCase):
+    """Runs without torch/ComfyUI: verifies WeightAdapterBase inheritance and .config/.bias handling."""
+
+    def _load_stubbed_h3lora(self):
+        import importlib
+        import importlib.util
+        import pathlib
+        import sys
+        import types
+        from unittest import mock
+
+        class _WeightAdapterBase:
+            def bypass_forward(self, org_forward, x, *args, **kwargs):
+                return org_forward(x, *args, **kwargs) + self.h(x, None)
+
+        class _LoRAAdapter(_WeightAdapterBase):
+            def __init__(self, loaded_keys, weights):
+                self.loaded_keys = loaded_keys
+                self.weights = weights
+
+        class _FakeTensor:
+            def __init__(self, shape):
+                self.shape = tuple(shape)
+                self.ndim = len(self.shape)
+
+            def to(self, **_kwargs):
+                return self
+
+        class _PatcherInjection:
+            def __init__(self, inject, eject):
+                self.inject = inject
+                self.eject = eject
+
+        torch_mod = types.ModuleType("torch")
+        torch_nn = types.ModuleType("torch.nn")
+        torch_nn_f = types.ModuleType("torch.nn.functional")
+        torch_nn_f.linear = lambda x, w: x
+        torch_nn_f.silu = lambda x: x
+        torch_mod.nn = torch_nn
+        torch_mod.float32 = "float32"
+
+        comfy_mod = types.ModuleType("comfy")
+        comfy_lora = types.ModuleType("comfy.lora")
+        comfy_mm = types.ModuleType("comfy.model_management")
+        comfy_mm.get_torch_device = lambda: "cpu"
+        comfy_ops = types.ModuleType("comfy.ops")
+        comfy_pe = types.ModuleType("comfy.patcher_extension")
+        comfy_pe.PatcherInjection = _PatcherInjection
+        comfy_pe.WrappersMP = types.SimpleNamespace(DIFFUSION_MODEL="diffusion_model")
+        comfy_utils = types.ModuleType("comfy.utils")
+        comfy_utils.load_torch_file = lambda _path, safe_load=True: {}
+        comfy_utils.get_attr = lambda obj, path: object()
+        class _BypassForwardHook:
+            def __init__(self, module, adapter, multiplier=1.0):
+                self.module = module
+                self.adapter = adapter
+                self.multiplier = multiplier
+
+            def inject(self):
+                pass
+
+            def eject(self):
+                pass
+
+        comfy_wa = types.ModuleType("comfy.weight_adapter")
+        comfy_wa.WeightAdapterBase = _WeightAdapterBase
+        comfy_wa.LoRAAdapter = _LoRAAdapter
+        comfy_wa.BypassForwardHook = _BypassForwardHook
+
+        comfy_mod.lora = comfy_lora
+        comfy_mod.model_management = comfy_mm
+        comfy_mod.ops = comfy_ops
+        comfy_mod.patcher_extension = comfy_pe
+        comfy_mod.utils = comfy_utils
+        comfy_mod.weight_adapter = comfy_wa
+
+        repo_root = pathlib.Path(__file__).resolve().parents[1]
+        stubs = {
+            "policy": importlib.import_module("h3_editor.policy"),
+            "torch": torch_mod,
+            "torch.nn": torch_nn,
+            "torch.nn.functional": torch_nn_f,
+            "comfy": comfy_mod,
+            "comfy.lora": comfy_lora,
+            "comfy.model_management": comfy_mm,
+            "comfy.ops": comfy_ops,
+            "comfy.patcher_extension": comfy_pe,
+            "comfy.utils": comfy_utils,
+            "comfy.weight_adapter": comfy_wa,
+        }
+        with mock.patch.dict(sys.modules, stubs):
+            spec = importlib.util.spec_from_file_location("_h3lora_stub_test", repo_root / "h3_editor" / "h3lora.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        return mod, _WeightAdapterBase, _LoRAAdapter, _FakeTensor, comfy_lora, comfy_utils
+
+    def test_stacked_lora_avoids_third_party_lora_adapter_tuple_indexing(self):
+        mod, WeightAdapterBase, LoRAAdapter, FakeTensor, _, _ = self._load_stubbed_h3lora()
+        self.assertTrue(issubclass(mod.StackedLoRA, WeightAdapterBase))
+        self.assertFalse(issubclass(mod.StackedLoRA, LoRAAdapter))
+
+        adapter = mod.StackedLoRA(
+            "diffusion_model.blocks.0.attn.qkv_proj.weight",
+            [(FakeTensor((6, 2)), FakeTensor((2, 4)), 0.85)],
+        )
+        self.assertEqual(len(adapter.weights), 2)
+        self.assertIsInstance(adapter, WeightAdapterBase)
+        self.assertNotIsInstance(adapter, LoRAAdapter)
+
+        # Simulate Minimax-H3-Temporal-Latent-Upscaler's _h3_fast_bypass_forward monkey-patch.
+        dispatched = []
+        adapter.add_to = lambda out, _x, _sigma: (dispatched.append(out), out)[1]
+
+        def simulated_fast_bypass_forward(hook, x, *args, **kwargs):
+            adp = hook.adapter
+            if (
+                isinstance(adp, LoRAAdapter)
+                and not getattr(adp, "is_conv", False)
+                and adp.weights is not None
+                and adp.weights[3] is None
+                and adp.weights[4] is None
+            ):
+                raise AssertionError("fast bypass path must not match StackedLoRA")
+            return adp.bypass_forward(hook.original_forward, x, *args, **kwargs)
+
+        hook = type("Hook", (), {"adapter": adapter, "original_forward": lambda _self, x: x})()
+        result = simulated_fast_bypass_forward(hook, "out")
+        self.assertEqual(result, "out")
+        self.assertEqual(dispatched, ["out"])
+
+    def test_module_from_patch_key_parses_weights_biases_and_plain_names(self):
+        mod, _, _, _, _, _ = self._load_stubbed_h3lora()
+        self.assertEqual(
+            mod._module_from_patch_key("diffusion_model.blocks.0.attn.qkv_proj.weight"),
+            "blocks.0.attn.qkv_proj",
+        )
+        self.assertEqual(
+            mod._module_from_patch_key("diffusion_model.blocks.0.attn.qkv_proj.bias"),
+            "blocks.0.attn.qkv_proj",
+        )
+        self.assertEqual(
+            mod._module_from_patch_key("blocks.0.attn.comfy_attention.config"),
+            "blocks.0.attn.comfy_attention.config",
+        )
+
+    def test_apply_ignores_config_keys_and_merges_only_bias_diffs(self):
+        mod, _, LoRAAdapter, FakeTensor, comfy_lora, comfy_utils = self._load_stubbed_h3lora()
+
+        weight_key = "diffusion_model.blocks.0.attn.qkv_proj.weight"
+        bias_key = "diffusion_model.blocks.0.attn.qkv_proj.bias"
+        lora_tensors = {
+            "blocks.0.attn.qkv_proj.lora_A.weight": FakeTensor((2, 4)),
+            "blocks.0.attn.qkv_proj.lora_B.weight": FakeTensor((6, 2)),
+            "blocks.0.attn.qkv_proj.diff_b": FakeTensor((6,)),
+            "blocks.0.attn.comfy_attention.config": FakeTensor((1,)),
+            "blocks.10.attn.comfy_attention.config": FakeTensor((1,)),
+            "token_refiner.blocks.0.attn.comfy_attention.config": FakeTensor((1,)),
+        }
+        comfy_utils.load_torch_file = lambda _path, safe_load=True: dict(lora_tensors)
+        load_calls = []
+
+        def fake_load_lora(_lora, to_load, log_missing=True):
+            load_calls.append(dict(to_load))
+            return {
+                weight_key: LoRAAdapter(
+                    set(),
+                    (FakeTensor((6, 2)), FakeTensor((2, 4)), None, None, None, None),
+                ),
+                bias_key: ("diff", (FakeTensor((6,)),)),
+                "blocks.0.attn.comfy_attention.config": ("config", (FakeTensor((1,)),)),
+                "blocks.10.attn.comfy_attention.config": ("config", (FakeTensor((1,)),)),
+                "token_refiner.blocks.0.attn.comfy_attention.config": ("config", (FakeTensor((1,)),)),
+            }
+
+        comfy_lora.load_lora = fake_load_lora
+
+        class _FakeDM:
+            def __init__(self):
+                self.blocks = [object()] * 50
+
+            def parameters(self):
+                return iter(())
+
+            def named_modules(self):
+                return iter(())
+
+        class _FakeModel:
+            def __init__(self):
+                self.diffusion_model = _FakeDM()
+
+            def state_dict(self):
+                return {weight_key: FakeTensor((6, 4))}
+
+        class _FakePatcher:
+            def __init__(self):
+                self.model = _FakeModel()
+                self.patches = {}
+                self.attachments = {}
+                self.injections = {}
+
+            def clone(self):
+                return self
+
+            def add_patches(self, patches, strength):
+                self.patches.update({k: (v, strength) for k, v in patches.items()})
+
+            def get_attachment(self, key):
+                return self.attachments.get(key)
+
+            def set_attachments(self, key, value):
+                self.attachments[key] = value
+
+            def get_model_object(self, _path):
+                return object()
+
+            def set_injections(self, key, value):
+                self.injections[key] = value
+
+            def remove_injections(self, key):
+                self.injections.pop(key, None)
+
+            def remove_wrappers_with_key(self, *_args):
+                pass
+
+        patcher = _FakePatcher()
+        with self.assertLogs(level="INFO") as logs:
+            mod.apply(patcher, "fake.safetensors", "fake_lora", 0.85, mode="auto")
+
+        joined = "\n".join(logs.output)
+        self.assertNotIn("mfy_attention", joined)
+        self.assertNotIn("ocks.0.attn.comfy_attention", joined)
+        self.assertNotIn("omfy_attention", joined)
+        self.assertNotIn("this model does not have", joined)
+        # Only the bias diff is merged; the weight stays in bypass (not double-applied).
+        self.assertEqual(list(patcher.patches.keys()), [bias_key])
+        self.assertEqual(list(patcher.attachments[mod.STACK][0]["bypass"].keys()), [weight_key])
+        self.assertEqual(len(load_calls), 1)
+        self.assertIn("1 at run time, 1 merged", joined)
 
 
 if __name__ == "__main__":

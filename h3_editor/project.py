@@ -413,9 +413,13 @@ def lora_names(profile, key="lora"):
     """The names a profile's LoRA may be installed under: as written, then that file in any folder.
 
     key is lora, or lora_text for the one a family samples its prompt-only clips with.
+    Custom checkpoint LoRAs match only their chosen file rather than a stem wildcard.
     """
     name = profile[key][0]
-    return [name, name.rsplit(".", 1)[0] + "*"]
+    if profile.get("custom_lora"):
+        return [name]
+    norm = name.replace("\\", "/")
+    return [norm, norm.rsplit("/", 1)[-1].rsplit(".", 1)[0] + "*"]
 
 
 def sigmas_node(scheduler, steps, sigmas=None):
@@ -458,10 +462,23 @@ def custom_profile(row):
     for key in ("sampler", "scheduler"):
         if isinstance(row.get(key), str) and row[key]:
             profile[key] = row[key]
-    if row.get("lora") is False:
+    lora = row.get("lora")
+    if lora is False:
         # A checkpoint with its turbo built in takes the family's settings without the family's LoRAs.
         profile.pop("lora", None)
         profile.pop("lora_text", None)
+        profile.pop("lora_node", None)
+    elif isinstance(lora, dict) and isinstance(lora.get("file"), str) and lora["file"].strip():
+        # A custom LoRA on the checkpoint replaces the family's LoRA(s) and always loads through H3Lora.
+        raw_strength = lora.get("strength", 1.0)
+        if isinstance(raw_strength, bool) or not isinstance(raw_strength, (int, float)):
+            strength = 1.0
+        else:
+            strength = round(max(LORA_RANGE[0], min(LORA_RANGE[1], float(raw_strength))), 2)
+        profile["lora"] = [lora["file"].strip(), strength]
+        profile["custom_lora"] = True
+        profile.pop("lora_text", None)
+        profile.pop("lora_node", None)
     if "refine_from" in base:
         # A final redraws as many steps at the larger size as the family it is based on.
         profile["refine_from"] = max(1, steps["final"] - (base["steps"]["final"] - base["refine_from"]))
@@ -628,8 +645,10 @@ def pick_file(names, available=None):
                            key=lambda f: (f.rsplit("/", 1)[-1], f))
             if found:
                 return listed[found[0]]
-        elif name in listed:
-            return listed[name]
+        else:
+            norm = name.replace("\\", "/")
+            if norm in listed:
+                return listed[norm]
     return None
 
 
@@ -880,7 +899,11 @@ def project_models(project, available=None, clip=None, quality="draft"):
     models["lora"] = realism_lora(available) or MODELS["lora"]
     for key in PROFILE_LORAS:
         if profile.get(key):
-            models["profile_" + key] = pick_file(lora_names(profile, key), available) or profile[key][0]
+            picked = pick_file(lora_names(profile, key), available)
+            if picked:
+                models["profile_" + key] = picked
+            elif not profile.get("custom_lora"):
+                models["profile_" + key] = profile[key][0]
     named = {key: name for key, name in (project.get("models") or {}).items() if name and name not in RETIRED}
     for key in MODEL_CHOICES:
         # A text encoder or VAE the project names but this machine lacks gives way to an installed one.
@@ -2286,7 +2309,7 @@ def render_graph(project, folder, clip, take, quality, seed, available=None, pat
     # A LoRA the family always samples with, such as a turbo LoRA. A family with one LoRA for each of its two
     # files gives the fl2va file its own.
     family_lora = "lora_text" if graph["10"]["inputs"]["checkpoint"] == "fl2va" and profile.get("lora_text") else "lora"
-    if profile.get(family_lora) and models.get("profile_" + family_lora):
+    if profile.get(family_lora) and models.get("profile_" + family_lora) and profile[family_lora][1]:
         name, strength = models["profile_" + family_lora], profile[family_lora][1]
         if profile.get("lora_node"):
             graph["94"] = {"class_type": profile["lora_node"], "inputs": {
@@ -4994,10 +5017,22 @@ def clean_checkpoints(value, limit=CHECKPOINT_LIMIT):
                     raise ValueError("steps must be whole numbers from %s to %s" % STEP_RANGE)
             made["steps"] = dict(steps)
         if row.get("lora") is not None:
-            if not isinstance(row["lora"], bool):
-                raise ValueError("lora is true to keep the base's LoRA, or false to render without it")
-            if row["lora"] is False:
-                made["lora"] = False
+            lora = row["lora"]
+            if isinstance(lora, bool):
+                if lora is False:
+                    made["lora"] = False
+            elif isinstance(lora, dict):
+                if not isinstance(lora.get("file"), str) or not lora["file"].strip():
+                    raise ValueError("a checkpoint's lora needs file, as models/loras lists it")
+                unknown = sorted(set(lora) - {"file", "strength"})
+                if unknown:
+                    raise ValueError("unknown checkpoint lora fields: %s. Allowed: file, strength" % ", ".join(unknown))
+                made["lora"] = {
+                    "file": lora["file"].strip(),
+                    "strength": clean_strength(lora.get("strength", 1.0), LORA_RANGE, "a checkpoint LoRA's strength"),
+                }
+            else:
+                raise ValueError("lora is true to keep the base's LoRA, false to leave it out, or {file, strength} for a custom LoRA")
         for key in ("sampler", "scheduler"):
             if row.get(key):
                 if not isinstance(row[key], str):
@@ -5669,7 +5704,7 @@ def face_detail_graph(project, folder, clip, take, source, seed, strength=face_d
             "format": "auto", "codec": "auto"}},
     }
     model = ["1", 0]
-    if profile.get("lora") and models.get("profile_lora"):
+    if profile.get("lora") and models.get("profile_lora") and profile["lora"][1]:
         lora_name, lora_strength = models["profile_lora"], profile["lora"][1]
         if profile.get("lora_node"):
             graph["94"] = {"class_type": profile["lora_node"], "inputs": {
@@ -6591,7 +6626,8 @@ def describe(project):
                                 name=size_name(project, quality))
                   for quality in SIZE_CHOICES},
         "checkpoints": [{"id": name, "title": profile["title"], "unet": profile["unet"][0], "steps": profile["steps"],
-                         "sampler": profile["sampler"], "scheduler": profile.get("scheduler") or "simple"}
+                         "sampler": profile["sampler"], "scheduler": profile.get("scheduler") or "simple",
+                         **({"lora": {"file": profile["lora"][0], "strength": profile["lora"][1]}} if profile.get("custom_lora") else {})}
                         for name, profile in profiles.items() if profile.get("custom")],
         "loras": [{"file": r["file"], "strength": r.get("strength", 1.0), "on": r.get("on") is not False}
                   for r in project.get("loras") or [] if isinstance(r, dict) and r.get("file")],
@@ -6939,7 +6975,7 @@ def plan_sprite_pose_fix(project, folder, clip, take, pose_index, prompt, mask_a
 
     model = ["1", 0]
     family_lora = "lora_text" if checkpoint == "fl2va" and profile.get("lora_text") else "lora"
-    if profile.get(family_lora) and models.get("profile_" + family_lora):
+    if profile.get(family_lora) and models.get("profile_" + family_lora) and profile[family_lora][1]:
         lname, lstrength = models["profile_" + family_lora], profile[family_lora][1]
         if profile.get("lora_node"):
             graph["94"] = {"class_type": profile["lora_node"], "inputs": {

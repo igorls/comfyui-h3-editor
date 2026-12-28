@@ -1329,6 +1329,11 @@ dialog.keys.cast-lightbox[open] { display: flex; flex-direction: column; }
 .model-actions .small { padding: 5px 11px; font-size: 12px; }
 .model-badge { color: var(--tungsten); font-size: 12px; font-weight: 600; }
 .model-editing { margin: 12px 0 14px; font-size: 15px; }
+.model-lora-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; margin-bottom: 12px; }
+.model-lora-row > .choice { margin-bottom: 0; min-width: 0; }
+.model-lora-row > button { height: 31px; padding: 0 11px; font-size: 12px; }
+.model-lora-strength { display: grid; gap: 6px; margin: -4px 0 12px; }
+.model-lora-strength > span { color: var(--muted); font-size: 12px; }
 .models-body > .small { padding: 5px 11px; font-size: 12px; }
 .model-note { color: var(--muted); font-size: 13px; }
 .models .hint.bad { color: var(--danger); }

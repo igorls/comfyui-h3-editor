@@ -316,8 +316,10 @@ file from `models/diffusion_models`; then set
 
 - the built-in model it is closest to. It starts from that model's settings and
   the way its finals are refined;
-- whether to add that model's LoRA, when it has one. Untick it for a checkpoint
-  that already has the turbo merged in, so the Turbo LoRA is not applied twice;
+- **Model LoRA**: keep the built-in model's LoRA (when it has one), pick
+  **None** for a checkpoint that already has the turbo merged in so the Turbo
+  LoRA is not applied twice, or pick any custom LoRA file from `models/loras`
+  with its own strength to always sample with this checkpoint;
 - steps for drafts and for finals, the sampler and the scheduler, where its
   author recommends others;
 - a second file for clips that are only a prompt, if the checkpoint comes with

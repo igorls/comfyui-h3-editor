@@ -1399,3 +1399,59 @@ test("official H3 prompt detection and deterministic conversion in Write shots",
   const unmapped = writer.parseOfficialH3Prompt(official, { language: "English", cast: [] }, 4);
   assert.deepEqual(unmapped.unmapped.map((s) => s.tag), ["<Subject 1>", "<Subject 2>"]);
 });
+
+test("custom checkpoint LoRA helpers handle defaults, none, custom files, slashes, summaries and missing files", () => {
+  const baseWithLora = { id: "h3_turbo", title: "MiniMax H3 Turbo", steps: { draft: 6, final: 6 }, sampler: "euler", scheduler: "simple", lora: "minimax_h3_turbo.safetensors" };
+  const basePlain = { id: "h3", title: "MiniMax H3", steps: { draft: 10, final: 20 }, sampler: "res_multistep", scheduler: "simple" };
+  const c = vm.createContext({
+    state: {
+      profiles: [baseWithLora, basePlain],
+      checkpoints: ["dope_ref.safetensors"],
+      loras: ["MiniMax-H3\\my_turbo.safetensors", "other.safetensors"],
+    },
+  });
+  for (const name of ["fileName", "isCheckpoint", "isCustomLora", "sameFile", "checkpointText"]) {
+    const match = source.match(new RegExp(`^const ${name} = [\\s\\S]*?;$`, "m"));
+    assert.ok(match, `missing ${name}`);
+    vm.runInContext(match[0], c);
+    c[name] = vm.runInContext(name, c);
+  }
+  functions(c, ["checkpointLoraKey", "checkpointLoraValue", "applyCheckpointLoraChoice", "missingCheckpointText", "asProfile", "modelSummary"]);
+
+  assert.equal(c.isCustomLora(undefined), false);
+  assert.equal(c.isCustomLora(false), false);
+  assert.equal(c.isCustomLora({ file: "  " }), false);
+  assert.equal(c.isCustomLora({ file: "MiniMax-H3/my_turbo.safetensors", strength: 0.85 }), true);
+
+  const row = { id: "m1", title: "DopeRef", unet: "dope_ref.safetensors", base: "h3_turbo" };
+  assert.equal(c.checkpointLoraValue(row, baseWithLora, c.state.loras), "");
+  assert.match(c.modelSummary(row), /adds minimax_h3_turbo/);
+
+  c.applyCheckpointLoraChoice(row, "__none__");
+  assert.equal(row.lora, false);
+  assert.equal(c.checkpointLoraValue(row, baseWithLora, c.state.loras), "__none__");
+  assert.equal(c.modelSummary(row).includes("adds "), false);
+
+  // Matches Windows backslash entry via sameFile even when stored with forward slash.
+  row.lora = { file: "MiniMax-H3/my_turbo.safetensors", strength: 0.85 };
+  assert.equal(c.checkpointLoraValue(row, baseWithLora, c.state.loras), "file:MiniMax-H3\\my_turbo.safetensors");
+  assert.match(c.modelSummary(row), /adds my_turbo at 0\.85/);
+  assert.equal(c.asProfile(row).available, true);
+
+  // Changing file preserves previous custom strength; resetting deletes row.lora.
+  c.applyCheckpointLoraChoice(row, "file:other.safetensors");
+  assert.deepEqual({ ...row.lora }, { file: "other.safetensors", strength: 0.85 });
+  assert.notEqual(c.checkpointText(row), c.checkpointText({ ...row, lora: { file: "other.safetensors", strength: 1 } }));
+  c.applyCheckpointLoraChoice(row, "");
+  assert.equal("lora" in row, false);
+
+  // Missing custom LoRA marks checkpoint unavailable with models/loras hint.
+  const missingRow = { id: "m2", unet: "dope_ref.safetensors", base: "h3", lora: { file: "gone.safetensors", strength: 0.9 } };
+  const prof = c.asProfile(missingRow);
+  assert.equal(prof.available, false);
+  assert.deepEqual([...prof.missingLoras], ["gone.safetensors"]);
+  assert.equal(c.missingCheckpointText(prof), "Not installed. Needs gone.safetensors in models/loras.");
+
+  const bothMissing = c.asProfile({ id: "m3", unet: "missing_model.safetensors", base: "h3", lora: { file: "gone.safetensors", strength: 1 } });
+  assert.equal(c.missingCheckpointText(bothMissing), "Not installed. Needs missing_model.safetensors in models/diffusion_models and gone.safetensors in models/loras.");
+});

@@ -406,7 +406,9 @@ changes.
 - `base` is the built-in profile whose settings it starts from (`h3` when left out). It
   keeps that profile's LoRA, such as the Turbo LoRA of `h3_turbo`, and the way its finals
   are refined. `"lora": false` leaves that LoRA out, for a checkpoint with the turbo
-  already merged in.
+  already merged in. `"lora": {"file": "...", "strength": 0.85}` attaches a custom LoRA
+  from `models/loras` (such as a custom turbo LoRA) in place of the base's LoRA, always
+  loaded through `H3Lora` (`strength` is optional and defaults to `1.0`).
 - `steps`, `sampler` and `scheduler` are optional and replace the base's. `GET /projects`
   lists the `samplers` and `schedulers` ComfyUI has. A HyperFlow file keeps its own
   schedule, so its `scheduler` is ignored.

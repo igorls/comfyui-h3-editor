@@ -4142,13 +4142,54 @@ function revealInspectorControl(selector) {
 
 const fileName = (file) => file.replaceAll("\\", "/").split("/").pop().replace(/\.(safetensors|gguf|ckpt|pt|pth)$/i, "");
 const isCheckpoint = (row) => row && typeof row.id === "string" && typeof row.unet === "string" && row.unet !== "";
+const isCustomLora = (lora) => Boolean(lora && typeof lora === "object" && typeof lora.file === "string" && lora.file.trim() !== "");
+
+function checkpointLoraKey(lora) {
+  if (isCustomLora(lora)) return [lora.file, typeof lora.strength === "number" ? lora.strength : 1];
+  return lora === false ? false : true;
+}
+
+function checkpointLoraValue(row, base, installedLoras = []) {
+  if (isCustomLora(row?.lora)) {
+    const matched = installedLoras.find((f) => sameFile(f, row.lora.file));
+    return "file:" + (matched || row.lora.file);
+  }
+  if (row?.lora === false && base?.lora) return "__none__";
+  return "";
+}
+
+function applyCheckpointLoraChoice(target, value) {
+  if (value === "__none__") {
+    target.lora = false;
+  } else if (String(value || "").startsWith("file:")) {
+    const prev = isCustomLora(target.lora) && typeof target.lora.strength === "number" ? target.lora.strength : 1;
+    target.lora = { file: value.slice("file:".length), strength: prev };
+  } else {
+    delete target.lora;
+  }
+}
+
+function missingCheckpointText(shown) {
+  const parts = [];
+  if (shown?.missingCheckpoints?.length) {
+    parts.push(shown.missingCheckpoints.join(" and ") + " in models/diffusion_models");
+  }
+  if (shown?.missingLoras?.length) {
+    parts.push(shown.missingLoras.join(" and ") + " in models/loras");
+  }
+  return "Not installed. Needs " + (parts.length ? parts.join(" and ") : (shown?.missing || []).join(" and ")) + ".";
+}
 
 // A checkpoint of the user's own, shaped like the built-in profiles the server lists.
 function asProfile(row) {
   const base = state.profiles.find((p) => p.id === (row.base || "h3"));
-  const missing = [row.unet, row.unet_text].filter((f) => f && !state.checkpoints.some((c) => sameFile(c, f)));
+  const missingCheckpoints = [row.unet, row.unet_text].filter((f) => f && !state.checkpoints.some((c) => sameFile(c, f)));
+  const missingLoras = isCustomLora(row.lora) && !(state.loras || []).some((l) => sameFile(l, row.lora.file))
+    ? [row.lora.file]
+    : [];
+  const missing = [...missingCheckpoints, ...missingLoras];
   return {
-    id: row.id, title: row.title || fileName(row.unet), own: true, available: !missing.length, missing,
+    id: row.id, title: row.title || fileName(row.unet), own: true, available: !missing.length, missing, missingCheckpoints, missingLoras,
     hint: "Your own checkpoint, on the settings of " + (base?.title || "MiniMax H3") + ".",
   };
 }
@@ -4167,7 +4208,7 @@ function adoptPreset(id) {
 
 // What a checkpoint says, in one order, to tell a project's copy from the preset it came from.
 const checkpointText = (row) => JSON.stringify([row.title || "", row.unet, row.unet_text || "", row.base || "h3",
-  row.steps?.draft ?? null, row.steps?.final ?? null, row.sampler || "", row.scheduler || "", row.lora !== false]);
+  row.steps?.draft ?? null, row.steps?.final ?? null, row.sampler || "", row.scheduler || "", checkpointLoraKey(row.lora)]);
 
 async function savePresets(rows, done) {
   try {
@@ -4388,12 +4429,16 @@ function modelSummary(row) {
   const custom = isCheckpoint(row);
   const base = custom ? state.profiles.find((p) => p.id === (row.base || "h3")) || {} : row;
   const steps = (quality) => (custom && row.steps?.[quality]) || base.steps?.[quality] || "?";
-  const lora = custom && row.lora === false ? null : base.lora;
   const parts = [
     steps("draft") + " and " + steps("final") + " steps",
     ((custom && row.sampler) || base.sampler || "") + " / " + ((custom && row.scheduler) || base.scheduler || "simple"),
   ];
-  if (lora) parts.push("adds " + fileName(lora) + (base.lora_text ? " and " + fileName(base.lora_text) : ""));
+  if (custom && isCustomLora(row.lora)) {
+    const s = typeof row.lora.strength === "number" ? row.lora.strength : 1;
+    parts.push("adds " + fileName(row.lora.file) + (s !== 1 ? " at " + s : ""));
+  } else if (!(custom && row.lora === false) && base.lora) {
+    parts.push("adds " + fileName(base.lora) + (base.lora_text ? " and " + fileName(base.lora_text) : ""));
+  }
   parts.push(fileName(row.unet || ""));
   return parts.filter(Boolean).join(", ");
 }
@@ -4474,50 +4519,36 @@ function renderModels() {
       choice("Model file for clips that are only a prompt", [["", "The same file"], ...files(row.unet_text)], row.unet_text || "", set("unet_text")),
       choice("Settings from", state.profiles.map((p) => [p.id, p.title + ": " + modelSummary(p).split(", ").slice(1).join(", ")]), row.base || "h3", set("base")),
     ];
-    if (base.lora) {
-      // A family such as MiniMax H3 Turbo samples with a LoRA. A checkpoint with that built in must not get it twice.
-      const keep = document.createElement("label");
-      keep.className = "check";
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.checked = row.lora !== false;
-      box.dataset.key = "Family LoRA";
-      box.addEventListener("change", () => {
+    const installedLoras = state.loras || [];
+    const loraOptions = base.lora
+      ? [
+          ["", "As " + base.title + ": " + fileName(base.lora) + (base.lora_text ? " and " + fileName(base.lora_text) : "")],
+          ["__none__", "None (turbo built in)"],
+        ]
+      : [["", "None"]];
+    if (isCustomLora(row.lora) && !installedLoras.some((f) => sameFile(f, row.lora.file))) {
+      loraOptions.push(["file:" + row.lora.file, row.lora.file + " (not installed)"]);
+    }
+    for (const f of installedLoras) loraOptions.push(["file:" + f, f]);
+    const loraChoice = choice("Model LoRA", loraOptions, checkpointLoraValue(row, base, installedLoras),
+      (v) => applyCheckpointLoraChoice(live(row.id), v));
+    const loraRow = document.createElement("div");
+    loraRow.className = "model-lora-row";
+    loraRow.append(loraChoice);
+    if (installedLoras.length) {
+      loraRow.append(button("Browse…", async () => {
+        const file = await pickFile2("Pick a model LoRA", installedLoras,
+          "From models/loras. Applied whenever this checkpoint renders, such as a custom turbo LoRA.", "h3take.loraFavorites");
+        if (!file) return;
         checkpoint();
-        if (box.checked) delete live(row.id).lora;
-        else live(row.id).lora = false;
+        applyCheckpointLoraChoice(live(row.id), "file:" + file);
         save();
         redraw();
-      });
-      const label = document.createElement("span");
-      // A family with a LoRA for each of its two files names both.
-      label.textContent = base.lora_text
-        ? "Add " + base.title + "'s LoRAs, " + fileName(base.lora) + " and " + fileName(base.lora_text)
-        : "Add " + base.title + "'s LoRA, " + fileName(base.lora);
-      keep.append(box, label);
-      const why = document.createElement("p");
-      why.className = "hint";
-      why.textContent = "Untick it for a checkpoint that already has its turbo built in.";
-      children.push(keep, why);
+      }, "quiet small"));
     }
-    children.push(pair, choice("Sampler", [["", "As " + base.title + ": " + (base.sampler || "")], ...state.samplers.map((n) => [n, n])], row.sampler || "", set("sampler")));
-    if (/hyperflow/i.test(fileName(row.unet)) || /\.gguf$/i.test(row.unet)) {
-      const own = document.createElement("p");
-      own.className = "hint";
-      own.textContent = "A HyperFlow file samples on its own schedule, so there is no scheduler to pick.";
-      children.push(own);
-    } else {
-      children.push(choice("Scheduler", [["", "As " + base.title + ": " + (base.scheduler || "simple")], ...state.schedulers.map((n) => [n, n])], row.scheduler || "", set("scheduler")));
-    }
-    const about = document.createElement("p");
-    about.className = "hint" + (shown && !shown.available ? " bad" : "");
-    about.textContent = shown && !shown.available
-      ? "Not installed. Needs " + shown.missing.join(" and ") + " in models/diffusion_models."
-      : "Renders with: " + modelSummary(row) + ". Empty steps follow " + base.title + ", and so does the way finals are refined.";
-    children.push(about);
-    body.replaceChildren(...children);
+    children.push(loraRow);
 
-    const inUse = state.project.profile === row.id;
+    const about = document.createElement("p");
     const preset = state.presets.find((r) => r.id === row.id);
     const same = preset && checkpointText(preset) === checkpointText(row);
     const keep = button(!preset ? "Save as a preset" : same ? "Saved as a preset" : "Update the preset", async () => {
@@ -4527,6 +4558,53 @@ function renderModels() {
         preset ? "Updated the preset." : "Saved. Every project now offers it.");
       renderModels();
     }, "quiet");
+    const summaryText = (target) => "Renders with: " + modelSummary(target) + ". Empty steps follow " + base.title + ", and so does the way finals are refined.";
+
+    if (isCustomLora(row.lora)) {
+      const strengthRow = document.createElement("div");
+      strengthRow.className = "model-lora-strength";
+      const strengthLabel = document.createElement("span");
+      strengthLabel.textContent = "Model LoRA strength";
+      const strength = typeof row.lora.strength === "number" ? row.lora.strength : 1;
+      strengthRow.append(strengthLabel, strengthSlider("Model LoRA strength", "Model LoRA strength",
+        strength, state.realism?.lora_range || [-2, 2], 1, (v) => {
+          const target = live(row.id);
+          if (isCustomLora(target.lora)) target.lora.strength = v;
+          renderInspector();
+          if (!shown || shown.available) about.textContent = summaryText(target);
+          keep.disabled = Boolean(preset && checkpointText(preset) === checkpointText(target));
+        }));
+      children.push(strengthRow);
+    }
+
+    const loraHint = document.createElement("p");
+    loraHint.className = "hint";
+    if (isCustomLora(row.lora)) {
+      loraHint.textContent = "Applied whenever this checkpoint renders, before project or shot LoRAs.";
+    } else if (base.lora) {
+      loraHint.textContent = "Pick None for a checkpoint that already has its turbo built in, or choose any LoRA file from models/loras.";
+    } else {
+      loraHint.textContent = "Optional: attach a turbo or style LoRA from models/loras to always sample with this checkpoint.";
+    }
+    children.push(loraHint);
+
+    children.push(pair, choice("Sampler", [["", "As " + base.title + ": " + (base.sampler || "")], ...state.samplers.map((n) => [n, n])], row.sampler || "", set("sampler")));
+    if (/hyperflow/i.test(fileName(row.unet)) || /\.gguf$/i.test(row.unet)) {
+      const own = document.createElement("p");
+      own.className = "hint";
+      own.textContent = "A HyperFlow file samples on its own schedule, so there is no scheduler to pick.";
+      children.push(own);
+    } else {
+      children.push(choice("Scheduler", [["", "As " + base.title + ": " + (base.scheduler || "simple")], ...state.schedulers.map((n) => [n, n])], row.scheduler || "", set("scheduler")));
+    }
+    about.className = "hint" + (shown && !shown.available ? " bad" : "");
+    about.textContent = shown && !shown.available
+      ? missingCheckpointText(shown)
+      : summaryText(row);
+    children.push(about);
+    body.replaceChildren(...children);
+
+    const inUse = state.project.profile === row.id;
     keep.disabled = Boolean(same);
     keep.title = "A preset is offered in every project";
     const go = button(inUse ? "The project renders with it" : "Render the project with it", () => use(row.id), "primary");

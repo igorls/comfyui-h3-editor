@@ -1326,6 +1326,54 @@ class CheckpointTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.own(lora="no")
 
+    def test_it_can_use_a_custom_model_lora_with_strength(self):
+        lora_file = "MiniMax-H3\\my_turbo.safetensors"
+        for base in ("h3", "h3_turbo", "lightx2v", "pi_h3"):
+            with self.subTest(base=base):
+                project = self.own(base=base, lora={"file": lora_file, "strength": 0.85})
+                made, _ = add_clip(project, {"action": "A keeper climbs."})
+                available = {"tuned_ref2va.safetensors", lora_file, "MiniMax-H3\\my_turbo_v2.safetensors"}
+                job, graph = plan_render(project, "x", made["id"], "draft", 3, available)
+                self.assertEqual(graph["94"], {
+                    "class_type": "H3Lora",
+                    "inputs": {"model": ["1", 0], "lora_name": lora_file, "strength": 0.85},
+                })
+                self.assertEqual(job["models"]["profile_lora"], lora_file)
+                self.assertEqual(job["models"]["profile_lora_strength"], 0.85)
+                if base == "lightx2v":
+                    # Prompt-only clip on lightx2v uses the custom LoRA and refine_sigmas, not lora_text / refine_sigmas_text.
+                    _, final = plan_render(project, "x", made["id"], "final", 3, available | FINALS)
+                    self.assertEqual(final["94"]["inputs"]["lora_name"], lora_file)
+                    self.assertEqual(final["87"]["inputs"]["sigmas"], REFINE_TAIL)
+
+        # Forward-slash config matches Windows backslash available entry, and does not fuzzy-match a sibling prefix.
+        project = self.own(base="h3", lora={"file": "MiniMax-H3/my_turbo.safetensors", "strength": 0.85})
+        made, _ = add_clip(project, {"action": "A keeper climbs."})
+        _, matched = plan_render(project, "x", made["id"], "draft", 3, {"tuned_ref2va.safetensors", lora_file})
+        self.assertEqual(matched["94"]["inputs"]["lora_name"], lora_file)
+        _, sibling_only = plan_render(project, "x", made["id"], "draft", 3, {"tuned_ref2va.safetensors", "MiniMax-H3\\my_turbo_v2.safetensors"})
+        self.assertNotIn("94", sibling_only)
+
+        # Zero strength omits node 94, and describe() surfaces the custom LoRA.
+        zero = self.own(base="h3", lora={"file": lora_file, "strength": 0})
+        self.assertNotIn("94", render_graph(zero, "x", clip(), "t1", "draft", 3))
+        summary = describe(self.own(base="h3", lora={"file": lora_file, "strength": 0.85}))
+        self.assertEqual(summary["checkpoints"][0]["lora"], {"file": lora_file, "strength": 0.85})
+
+        # Validation defaults omitted strength to 1.0 and rejects bad payloads.
+        default_strength = self.own(base="h3", lora={"file": lora_file})
+        self.assertEqual(default_strength["checkpoints"][0]["lora"], {"file": lora_file, "strength": 1.0})
+        for bad in ({}, {"file": "  "}, {"file": lora_file, "strength": 2.5}, {"file": lora_file, "strength": True},
+                    {"file": lora_file, "extra": 1}):
+            with self.assertRaises(ValueError):
+                self.own(base="h3", lora=bad)
+
+        # Hand-edited malformed lora dict in project JSON does not crash render_graph.
+        hand = new_project("x")
+        hand["checkpoints"] = [{"id": "tuned", "unet": "tuned_ref2va.safetensors", "base": "h3", "lora": {"file": 123}}]
+        hand["profile"] = "tuned"
+        self.assertNotIn("94", render_graph(hand, "x", clip(), "t1", "draft", 3))
+
     def test_the_merged_community_checkpoints_are_built_in(self):
         for name, steps in (("eros", (6, 8)), ("dasiwa_v5", (6, 8)), ("prism_v3", (6, 8)), ("triprism", (6, 8))):
             project = new_project("x")
