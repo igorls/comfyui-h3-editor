@@ -4456,8 +4456,9 @@ def set_transition(project, item_id, kind, frames=12):
     limit = min(item_length(before), item_length(item)) - 1 if before else 0
     length = 0 if kind == "none" else max(2, min(int(frames), limit))
     shift = length - old
+    start = item["start"]
     for other in project.get("timeline", []):
-        if other is item or other["start"] > item["start"]:
+        if other is item or other["start"] > start:
             other["start"] -= shift
     if kind == "none":
         item.pop("transition", None)
@@ -4498,10 +4499,24 @@ def update_item(project, item_id, fields, ripple=False):
         raise ValueError("an item needs a start of 0 or more and at least 6 frames between in and out")
     if take and last > take["frames"]:
         raise ValueError("out is past the end of the take, which has %s frames" % take["frames"])
-    item.update({"start": start, "in": first, "out": last})
     if ripple and "start" not in changed:
-        shift_from(project, old_end, item_end(item) - old_end, skip=item)
-    if "speed" in fields:
+        # A transition starts before the old end. Move every later placement by the
+        # same amount, accounting for any speed change in this edit just once.
+        if "speed" in fields:
+            changed["speed"] = clean_speed(fields["speed"])
+        new_end = item_end(dict(item, **changed))
+        shift = new_end - old_end
+        if shift < 0 and item.get("transition") and "transition" not in fields:
+            before = previous_item(project, item)
+            if before and new_end <= item_end(before):
+                raise ValueError("shorten the incoming transition before trimming this clip")
+        later = [other for other in project["timeline"] if other["start"] > start]
+        if any(other["start"] + shift <= start for other in later):
+            raise ValueError("shorten the next transition before trimming this clip")
+        for other in later:
+            other["start"] += shift
+    item.update(changed)
+    if "speed" in fields and "speed" not in changed:
         set_speed(project, item_id, fields["speed"])
     for key in ("fade_in", "fade_out"):
         if key in fields:

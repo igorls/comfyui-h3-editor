@@ -120,6 +120,48 @@ class TimelineTest(unittest.TestCase):
         update_item(project, store.ordered(project)[0]["id"], {"out": 100}, ripple=True)
         self.assertEqual(starts(project), [(0, 100), (100, 224)])
 
+    def test_a_ripple_trim_keeps_the_transition_and_the_following_cut(self):
+        project = scene(48, 48, 48)
+        first, second, _ = store.ordered(project)
+        set_transition(project, second["id"], "dissolve", 8)
+        apply_op(project, {"op": "update_item", "item": first["id"], "fields": {"out": 32}, "ripple": True}, {})
+        self.assertEqual(starts(project), [(0, 32), (24, 72), (72, 120)])
+        self.assertEqual(store.export_plan(project)["gaps"], 0)
+        update_item(project, first["id"], {"out": 48}, ripple=True)
+        self.assertEqual(starts(project), [(0, 48), (40, 88), (88, 136)])
+
+    def test_a_ripple_trim_with_speed_preserves_the_gap_after_the_transition(self):
+        project = scene(48, 48, 48)
+        first, second, third = store.ordered(project)
+        set_transition(project, second["id"], "dissolve", 8)
+        update_item(project, third["id"], {"start": 100})
+        update_item(project, first["id"], {"out": 32, "speed": 2}, ripple=True)
+        self.assertEqual(starts(project), [(0, 16), (8, 56), (68, 116)])
+        update_item(project, first["id"], {"out": 24})
+        self.assertEqual(starts(project), [(0, 12), (8, 56), (68, 116)])
+
+    def test_a_ripple_trim_cannot_move_the_transition_before_the_clip(self):
+        project = scene(48, 48)
+        first, second = store.ordered(project)
+        set_transition(project, second["id"], "dissolve", 8)
+        with self.assertRaisesRegex(ValueError, "transition"):
+            update_item(project, first["id"], {"out": 6}, ripple=True)
+        self.assertEqual(starts(project), [(0, 48), (40, 88)])
+
+    def test_a_ripple_trim_between_transitions_can_shorten_or_remove_the_incoming_one(self):
+        project = scene(48, 48, 48)
+        _, middle, last = store.ordered(project)
+        set_transition(project, middle["id"], "dissolve", 20)
+        set_transition(project, last["id"], "dissolve", 8)
+        fields = {"out": 18, "speed": 2}
+        with self.assertRaisesRegex(ValueError, "transition"):
+            update_item(project, middle["id"], fields, ripple=True)
+        self.assertEqual(starts(project), [(0, 48), (28, 76), (68, 116)])
+        for transition, start in (("none", 48), ({"type": "dissolve", "frames": 4}, 44)):
+            edited = copy.deepcopy(project)
+            update_item(edited, middle["id"], dict(fields, transition=transition), ripple=True)
+            self.assertEqual(starts(edited), [(0, 48), (start, start + 9), (start + 1, start + 49)])
+
     def test_out_past_the_take_is_refused(self):
         project = scene(124)
         with self.assertRaisesRegex(ValueError, "124 frames"):
