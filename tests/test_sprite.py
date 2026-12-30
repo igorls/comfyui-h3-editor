@@ -258,6 +258,43 @@ class SpriteImageTest(unittest.TestCase):
                 signatures.add(hashlib.sha256(frames[:14].tobytes()).hexdigest())
         self.assertEqual(len(signatures), len(sprite.DIRECTIONS) * len(sprite.CAMERAS))
 
+    def test_long_idle_wraps_for_webp_without_changing_frame_order_or_png_only_exports(self):
+        count = len(sprite.playback_indices({"start": 6}, 7, True, True))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "idle.png"
+            strip = Image.new("RGBA", (count * 512, 32))
+            for i in range(count):
+                strip.putpixel((i * 512, 0), (i, 0, 0, 255))
+            strip.save(path)
+            rows = [("idle_S", path, dict(poses=count, pivot=[256, 30], fps=24), dict(mirrored=False))]
+            with zipfile.ZipFile(io.BytesIO(sprite.pack_atlas(rows, (512, 32), "illustrated"))) as archive:
+                meta = json.loads(archive.read("sprites.json"))
+                frames = meta["animations"]["idle_S"]["frames"]
+                self.assertEqual(len(frames), count)
+                for name in ("sprites.png", "sprites.webp"):
+                    with Image.open(io.BytesIO(archive.read(name))) as image:
+                        image.load()
+                        self.assertEqual(image.size, (meta["size"]["w"], meta["size"]["h"]))
+                        self.assertLessEqual(max(image.size), 16383)
+                        if name == "sprites.png":
+                            for i, rect in enumerate(frames):
+                                self.assertEqual(image.getpixel((rect["x"], rect["y"])), (i, 0, 0, 255))
+            png_only = sprite.pack_atlas(rows, (512, 32), "illustrated", include_webp=False)
+            with zipfile.ZipFile(io.BytesIO(png_only)) as archive:
+                self.assertNotIn("sprites.webp", archive.namelist())
+                self.assertEqual(json.loads(archive.read("sprites.json"))["size"], {"w": count * 512, "h": 32})
+
+    def test_wrapped_webp_counts_the_padding_towards_the_pixel_budget(self):
+        # Nine cells fit in a 3x3 grid, but the usual four-column wrap allocates 12.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sprite, "MAX_ATLAS_PIXELS", 9*64*64):
+            rows = []
+            for direction, count in (("N", 5), ("E", 4)):
+                path = Path(tmp) / (direction + ".png")
+                Image.new("RGBA", (count * 64, 64)).save(path)
+                rows.append(("run_" + direction, path, dict(poses=count, pivot=[32, 59], fps=24), dict(mirrored=False)))
+            with zipfile.ZipFile(io.BytesIO(sprite.pack_atlas(rows, 64, "illustrated"))) as archive:
+                self.assertEqual(json.loads(archive.read("sprites.json"))["size"], {"w": 192, "h": 192})
+
     def test_mirrored_atlas_preserves_pose_order_and_reflects_the_pivot(self):
         with tempfile.TemporaryDirectory() as tmp:
             strip = Image.new("RGBA", (128, 64))

@@ -9,6 +9,7 @@ TILE, BODY = 64, 48
 EXPORT_SIZES = (64, 128, 256)
 MIN_TILE, MAX_TILE = 32, 512
 MAX_ATLAS_PIXELS = 32 * 1024 * 1024
+MAX_WEBP_SIDE = 16383
 PIVOT = (32, 59)
 MATTE_PREFIX = "background_removal:"
 # The edge of a cell: soft keeps partly covered pixels, hard makes every pixel fully in or out (pixel art).
@@ -1150,6 +1151,18 @@ def pack_atlas(rows, tile, style, include_webp=True, webp_quality=84):
         # cells and keep the exact location of every frame in the manifest.
         columns = 1 << (math.isqrt(cells - 1)).bit_length()
         height = math.ceil(cells / columns)
+    write_webp = bool(include_webp and style == "illustrated")
+    if write_webp and (max(columns * tile_w, height * tile_h) > MAX_WEBP_SIDE
+                       or columns * height * tile_w * tile_h > MAX_ATLAS_PIXELS):
+        # A 24 fps idle can exceed WebP's width even when the whole atlas fits the pixel budget.
+        # Include row padding in the budget and use the same frame rectangles for both images.
+        compact = True
+        cells = sum(counts)
+        grids = ((cols, math.ceil(cells / cols)) for cols in range(1, min(cells, MAX_WEBP_SIDE // tile_w) + 1))
+        fitting = [(w, h) for w, h in grids if h * tile_h <= MAX_WEBP_SIDE and w * h * tile_w * tile_h <= MAX_ATLAS_PIXELS]
+        if not fitting:
+            raise ValueError("This atlas is too large. Choose a smaller export size.")
+        columns, height = min(fitting, key=lambda grid: max(grid[0] * tile_w, grid[1] * tile_h))
     atlas = Image.new("RGBA", (columns * tile_w, height * tile_h))
     animations = {}
     offset = 0
@@ -1185,7 +1198,6 @@ def pack_atlas(rows, tile, style, include_webp=True, webp_quality=84):
                                             span=round(float(np.percentile(spans, 90)), 1) if spans else 0),
                                 ground_speed=0, steps=[], waived=[],
                                 **source)
-    write_webp = bool(include_webp and style == "illustrated")
     if style == "indexed":
         atlas = atlas.quantize(colors=256, method=Image.Quantize.FASTOCTREE)
     manifest = dict(format="animwright/1", name="Sprites", image="sprites.png", height=BODY * tile_h // TILE,
